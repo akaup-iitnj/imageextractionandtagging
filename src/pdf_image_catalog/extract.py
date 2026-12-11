@@ -35,7 +35,12 @@ from pdf_image_catalog.models import (
     TextBlock,
 )
 from pdf_image_catalog.textutil import (
+    is_choice_label,
+    is_contact_line,
+    is_contents_entry,
+    is_map_title,
     is_small_type_caption,
+    is_teacher_instruction,
     is_weak_caption,
     looks_like_caption_start,
     normalize_space,
@@ -107,6 +112,7 @@ def extract_assets(
         figures.extend(page_figures)
         decorations.extend(page_decorations)
         warnings.extend(page_warnings)
+    figures = _group_figures(figures)
     figures.sort(key=_asset_sort)
     grouped = _group_decorations(decorations)
     return figures + grouped, warnings
@@ -120,11 +126,20 @@ def _assets_on_page(
     zoom: float,
 ) -> tuple[list[ExtractedAsset], list[ExtractedAsset], list[str]]:
     warnings: list[str] = []
+    kept = [image for image in page.images if not _is_speck(image) and not _is_empty_frame(image)]
+    map_figure = _render_map(document, page, kept, zoom, warnings)
+    if map_figure is not None:
+        kept = [image for image in kept if not _is_map_shard(image)]
     content: list[RasterImage] = []
     decorations: list[ExtractedAsset] = []
-    for image in page.images:
+    has_full_page = any(_is_full_page(image, page) for image in kept)
+    texts = _merge_caption_blocks(page.texts)
+    for image in kept:
         if _is_full_page(image, page):
             content.append(image)
+            continue
+        if has_full_page and _beside_full_page(image, page) and not _has_strong_caption(image, texts, page):
+            decorations.append(_decoration_asset(image, page, "icon"))
             continue
         kind = _decoration_kind(image, page, counts, page_count)
         if kind:
@@ -132,7 +147,6 @@ def _assets_on_page(
         else:
             content.append(image)
 
-    texts = _merge_caption_blocks(page.texts)
     stubs, used_text = _pair_images(content, texts, page)
     renders = _render_unpaired_captions(
         document,
@@ -145,10 +159,30 @@ def _assets_on_page(
         warnings,
     )
     figures = list(stubs.values()) + renders
+    if map_figure is not None:
+        figures.append(map_figure)
+    lesson: list[ExtractedAsset] = []
     for figure in figures:
         if figure.extraction == "raster" and _is_full_page_box(figure, page):
             figure.extraction = "full-page-scan"
-    return figures, decorations, warnings
+        if _is_quiz_choice(figure):
+            figure.role = "decoration"
+            figure.decoration_kind = "choice"
+            figure.caption = ""
+            figure.title = ""
+            figure.figure_label = None
+            figure.name_source = "page"
+            decorations.append(figure)
+            continue
+        if figure.caption and is_choice_label(figure.caption) and not figure.figure_label:
+            # A bare page number under a photo is not its caption.
+            page_number = figure.occurrences[0].page_number
+            figure.caption = ""
+            figure.title = f"Image on page {page_number}"
+            figure.name_source = "page"
+        lesson.append(figure)
+    _name_full_page_figures(lesson, page, texts)
+    return lesson, decorations, warnings
 
 
 def _pair_images(
@@ -169,6 +203,9 @@ def _pair_images(
     for _score, image_index, text_index, text in candidates:
         if image_index in assigned or text_index in used_text:
             continue
+        # One credit line under a row of pictures does not name every picture.
+        if not parse_strong_caption(text.text) and _shared_label(text.box, images[image_index].box, images):
+            continue
         assigned[image_index] = (text_index, text)
         used_text.add(text_index)
 
@@ -183,6 +220,7 @@ def _pair_images(
             text.text if text else "",
             others,
         )
+    _drop_repeated_captions(stubs)
     return stubs, used_text
 
 
@@ -245,6 +283,7 @@ def _render_unpaired_captions(
                 label,
             ),
             relevant=relevant_sentences(context, text.text, label),
+            name_source="caption",
             png=png,
             width=width,
             height=height,
@@ -276,7 +315,11 @@ def _figure_from_raster(
     else:
         label = None
         caption = ""
-        title = _title_from_nearby(page, image.box, obstacles)
+        # Nearby sentences stay in nearby_text. They are not the picture's name.
+        title = f"Image on page {page.page_number}"
+        name_source = "page"
+    if caption_text:
+        name_source = "caption"
     context = _page_text(page.texts)
     return _make_asset(
         role="figure",
@@ -288,6 +331,7 @@ def _figure_from_raster(
         context=context,
         nearby=_nearby(_body_texts(page), image.box, caption, obstacles, label),
         relevant=relevant_sentences(context, caption, label),
+        name_source=name_source,
         png=image.png,
         width=image.width,
         height=image.height,
@@ -307,6 +351,7 @@ def _decoration_asset(image: RasterImage, page: PageContent, kind: str) -> Extra
         context="",
         nearby="",
         relevant=[],
+        name_source="page",
         png=image.png,
         width=image.width,
         height=image.height,
@@ -326,6 +371,7 @@ def _make_asset(
     context: str,
     nearby: str,
     relevant: list[str],
+    name_source: str,
     png: bytes,
     width: int,
     height: int,
@@ -346,6 +392,7 @@ def _make_asset(
         width=width,
         height=height,
         image_sha256=digest,
+        name_source=name_source,
         occurrences=[occurrence],
     )
 
@@ -615,6 +662,14 @@ def _body_font_size(texts: list[TextBlock]) -> float:
 def _caption_score(image: Box, text: TextBlock, page: PageContent, body_size: float) -> float | None:
     if looks_like_chapter_heading(text.text):
         return None
+    if is_contents_entry(text.text) or is_contact_line(text.text) or is_teacher_instruction(text.text):
+        return None
+    # A large heading names the page. It does not caption the logo beside it.
+    if (
+        text.font_size >= max(body_size + 4, 16)
+        and image.area < page.width * page.height * 0.5
+    ):
+        return None
     below = _gap_below(image, text.box)
     above = _gap_above(image, text.box)
     if below is None and above is None:
@@ -626,6 +681,8 @@ def _caption_score(image: Box, text: TextBlock, page: PageContent, body_size: fl
     padded = image.expand_x(24, page.box)
     if _overlap_x(image, text.box) < 0.25 and _overlap_x(padded, text.box) < 0.25:
         return None
+    if is_map_title(text.text) and parse_strong_caption(text.text) is None:
+        return None
     strong = parse_strong_caption(text.text) is not None
     small = (
         below is not None
@@ -633,7 +690,8 @@ def _caption_score(image: Box, text: TextBlock, page: PageContent, body_size: fl
         and is_small_type_caption(text.text, text.font_size, body_size)
     )
     weak = below is not None and below <= 22 and is_weak_caption(text.text)
-    if not strong and not small and not weak:
+    choice = below is not None and below <= 22 and is_choice_label(text.text)
+    if not strong and not small and not weak and not choice:
         return None
     if strong:
         score = 10.0
@@ -756,21 +814,291 @@ def _image_between(figure: Box, text: Box, other: Box) -> bool:
     return False
 
 
-def _title_from_nearby(page: PageContent, box: Box, obstacles: list[Box]) -> str:
-    nearby = _nearby(_body_texts(page), box, "", obstacles)
-    text = normalize_space(nearby)
-    if not text:
-        return f"Image on page {page.page_number}"
-    sentence = text.split("\n")[0]
-    words = sentence.split()
-    if len(words) > 14:
-        sentence = " ".join(words[:14])
-    return sentence.rstrip(".")
+def _drop_repeated_captions(stubs: dict[int, ExtractedAsset]) -> None:
+    """The same credit line must not name every picture on the page."""
+
+    groups: dict[str, list[ExtractedAsset]] = defaultdict(list)
+    for asset in stubs.values():
+        if asset.figure_label or not asset.caption:
+            continue
+        groups[normalize_space(asset.caption).casefold()].append(asset)
+    for assets in groups.values():
+        if len(assets) < 2:
+            continue
+        for asset in assets:
+            page_number = asset.occurrences[0].page_number
+            asset.caption = ""
+            asset.figure_label = None
+            asset.title = f"Image on page {page_number}"
+            asset.name_source = "page"
+
+
+def _shared_label(text: Box, image: Box, images: list[RasterImage]) -> bool:
+    """True when this line sits equally close under or over more than one picture."""
+
+    own_below = _gap_below(image, text)
+    own_above = _gap_above(image, text)
+    for other in images:
+        if other.box == image:
+            continue
+        if _overlap_x(other.box, text) < 0.25:
+            continue
+        if own_below is not None:
+            other_below = _gap_below(other.box, text)
+            if other_below is not None and abs(other_below - own_below) <= 16:
+                return True
+        if own_above is not None:
+            other_above = _gap_above(other.box, text)
+            if other_above is not None and abs(other_above - own_above) <= 16:
+                return True
+    return False
 
 
 def _page_text(blocks: list[TextBlock]) -> str:
     ordered = sorted(blocks, key=lambda block: (round(block.box.y0 / 6) * 6, block.box.x0))
     return "\n".join(block.text for block in ordered)
+
+
+def _is_speck(image: RasterImage) -> bool:
+    """A few pixels, or a hairline, is not a picture and not worth storing."""
+
+    if image.width <= 8 or image.height <= 8:
+        return True
+    if image.width * image.height < 80:
+        return True
+    if image.box.width < 4 or image.box.height < 4:
+        return True
+    if image.box.height < 6 and image.box.width > 40:
+        return True
+    if image.box.width < 6 and image.box.height > 40:
+        return True
+    return False
+
+
+def _is_empty_frame(image: RasterImage) -> bool:
+    """A white box with a stroke, such as an empty rounded rectangle."""
+
+    if image.width < 30 or image.height < 30:
+        return False
+    try:
+        picture = Image.open(io.BytesIO(image.png)).convert("RGB")
+    except Exception:
+        return False
+    width, height = picture.size
+    inner = picture.crop(
+        (
+            int(width * 0.25),
+            int(height * 0.25),
+            max(int(width * 0.25) + 1, int(width * 0.75)),
+            max(int(height * 0.25) + 1, int(height * 0.75)),
+        )
+    )
+    if any(high - low > 15 for low, high in inner.getextrema()):
+        return False
+    sample = inner.getpixel((inner.width // 2, inner.height // 2))
+    if any(channel < 235 for channel in sample):
+        return False
+    # The stroke often sits a few pixels in from the edge, not on the outer row.
+    band = max(3, int(min(width, height) * 0.08))
+    dark = 0
+    checked = 0
+    step_x = max(1, width // 24)
+    step_y = max(1, height // 24)
+    ys = list(range(0, band)) + list(range(height - band, height))
+    xs = list(range(0, band)) + list(range(width - band, width))
+    for x in range(0, width, step_x):
+        for y in ys:
+            checked += 1
+            if sum(picture.getpixel((x, y))) < 700:
+                dark += 1
+    for y in range(0, height, step_y):
+        for x in xs:
+            checked += 1
+            if sum(picture.getpixel((x, y))) < 700:
+                dark += 1
+    return checked > 0 and dark / checked >= 0.08
+
+
+def _is_map_shard(image: RasterImage) -> bool:
+    return image.box.area < 15000 or image.width < 80 or image.height < 80
+
+
+def _render_map(
+    document: fitz.Document,
+    page: PageContent,
+    images: list[RasterImage],
+    zoom: float,
+    warnings: list[str],
+) -> ExtractedAsset | None:
+    """Render a drawn "Map of …" page as one picture instead of coastline shards."""
+
+    title = _map_title_block(page)
+    if title is None:
+        return None
+    if any(image.box.area > 20000 and image.width >= 80 and image.height >= 80 for image in images):
+        return None
+    region = Box(36, title.box.y1 + 4, page.width - 36, page.height * 0.92)
+    clipped = region.clamp(page.box)
+    if clipped is None:
+        return None
+    try:
+        rendered = _trim_margin(_render_clip(document[page.page_number - 1], clipped, zoom))
+    except Exception as exc:
+        warnings.append(
+            f"Page {page.page_number}: could not render a map ({exc.__class__.__name__})."
+        )
+        return None
+    if _ink_is_sparse(rendered):
+        return None
+    png, digest, width, height = _encode(rendered)
+    text = normalize_space(title.text)
+    context = _page_text(page.texts)
+    return _make_asset(
+        role="figure",
+        extraction="rendered-region",
+        decoration_kind=None,
+        caption=text,
+        figure_label=None,
+        title=text.rstrip("."),
+        context=context,
+        nearby="",
+        relevant=[],
+        name_source="map",
+        png=png,
+        width=width,
+        height=height,
+        digest=digest,
+        occurrence=Occurrence(page.page_number, page.page_label, clipped.rounded()),
+    )
+
+
+def _map_title_block(page: PageContent) -> TextBlock | None:
+    for block in sorted(page.texts, key=lambda item: item.box.y0):
+        if block.box.y0 > page.height * 0.5:
+            break
+        if is_map_title(block.text):
+            return block
+    return None
+
+
+def _ink_is_sparse(image: Image.Image) -> bool:
+    """A blank worksheet has almost no dark pixels. A line map has some."""
+
+    histogram = image.convert("L").histogram()
+    ink = sum(histogram[:180])
+    return ink < 800
+
+
+def _is_quiz_choice(figure: ExtractedAsset) -> bool:
+    if figure.name_source == "map" or figure.figure_label:
+        return False
+    if not figure.caption or not is_choice_label(figure.caption):
+        return False
+    box = figure.occurrences[0].box
+    width = box[2] - box[0]
+    height = box[3] - box[1]
+    return width <= 220 and height <= 200
+
+
+def _beside_full_page(image: RasterImage, page: PageContent) -> bool:
+    return image.box.area < page.width * page.height * 0.25
+
+
+def _has_strong_caption(image: RasterImage, texts: list[TextBlock], page: PageContent) -> bool:
+    body_size = _body_font_size(texts)
+    for text in texts:
+        if parse_strong_caption(text.text) is None:
+            continue
+        if _caption_score(image.box, text, page, body_size) is not None:
+            return True
+    return False
+
+
+def _name_full_page_figures(
+    figures: list[ExtractedAsset],
+    page: PageContent,
+    texts: list[TextBlock],
+) -> None:
+    heading = _page_heading_text(texts)
+    for figure in figures:
+        if figure.figure_label or figure.name_source == "map":
+            continue
+        if figure.extraction != "full-page-scan" and not _is_full_page_box(figure, page):
+            continue
+        if heading:
+            figure.title = heading
+            figure.caption = ""
+            figure.name_source = "heading"
+        else:
+            figure.title = f"Image on page {page.page_number}"
+            figure.caption = ""
+            figure.name_source = "page"
+
+
+def _page_heading_text(texts: list[TextBlock]) -> str | None:
+    """The largest line on a full-page picture, when it is clearly a heading."""
+
+    candidates = [
+        block
+        for block in texts
+        if 3 <= len(normalize_space(block.text)) <= 90
+        and len(normalize_space(block.text).split()) <= 16
+        and not is_contact_line(block.text)
+        and not is_contents_entry(block.text)
+        and not is_teacher_instruction(block.text)
+        and not parse_strong_caption(block.text)
+    ]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda block: (block.font_size, -block.box.y0))
+    others = [block.font_size for block in texts if block is not best]
+    if others:
+        others.sort()
+        typical = others[len(others) // 2]
+        if best.font_size < typical + 4 or best.font_size < 16:
+            return None
+    elif best.font_size < 16:
+        return None
+    return normalize_space(best.text).strip(" \"'“”‘’")
+
+
+def _group_figures(items: list[ExtractedAsset]) -> list[ExtractedAsset]:
+    """The same photo on several pages is one file, with every page listed."""
+
+    groups: dict[str, ExtractedAsset] = {}
+    order: list[ExtractedAsset] = []
+    for asset in items:
+        existing = groups.get(asset.image_sha256)
+        if existing is None:
+            groups[asset.image_sha256] = asset
+            order.append(asset)
+            continue
+        existing.occurrences.extend(asset.occurrences)
+        if _better_name(asset, existing):
+            _adopt_name(existing, asset)
+    for asset in order:
+        asset.occurrences.sort(key=lambda item: (item.page_number, item.box[1], item.box[0]))
+    return order
+
+
+def _better_name(candidate: ExtractedAsset, current: ExtractedAsset) -> bool:
+    return _name_rank(candidate) > _name_rank(current)
+
+
+def _name_rank(asset: ExtractedAsset) -> tuple:
+    source = {"caption": 3, "map": 3, "heading": 2, "page": 1}.get(asset.name_source, 0)
+    return (source, 1 if asset.figure_label else 0, len(asset.caption), -asset.occurrences[0].page_number)
+
+
+def _adopt_name(target: ExtractedAsset, source: ExtractedAsset) -> None:
+    target.caption = source.caption
+    target.figure_label = source.figure_label
+    target.title = source.title
+    target.context = source.context
+    target.nearby_text = source.nearby_text
+    target.relevant_sentences = source.relevant_sentences
+    target.name_source = source.name_source
+    target.extraction = source.extraction
 
 
 def _decoration_kind(

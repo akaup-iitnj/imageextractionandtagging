@@ -65,6 +65,9 @@ def adjacent_content_bigrams(text: str) -> list[str]:
 
 
 def _tags(figure: TagInput, title: str) -> list[str]:
+    # A guessed name must not be tagged as if the nearby sentence described the picture.
+    if figure.name_source == "page":
+        return ["no-printed-caption"]
     tags: list[str] = []
     stripped = strip_leading_article(title).rstrip(".")
     if stripped:
@@ -82,10 +85,14 @@ def _tags(figure: TagInput, title: str) -> list[str]:
     for tag, needles in TYPE_RULES:
         if any(needle in blob for needle in needles):
             tags.append(tag)
-    if figure.extraction == "rendered-region" and "diagram" not in tags:
+    if figure.extraction == "rendered-region" and figure.name_source != "map" and "diagram" not in tags:
         tags.append("diagram")
     if figure.extraction == "full-page-scan":
         tags.append("full-page-scan")
+    if figure.name_source == "heading":
+        tags.append("no-printed-caption")
+    if figure.name_source == "map":
+        tags.append("map")
     chapter = figure.chapter_title.strip()
     if chapter and chapter not in {"Document", "Front matter"}:
         # The chapter title already lives on chapter_title. Repeating it on
@@ -110,13 +117,32 @@ def _placement_hint(figure: TagInput, title: str) -> str:
     where = ""
     if figure.chapter_title and figure.chapter_title not in {"Document", "Front matter"}:
         where = f" in {figure.chapter_title}"
+    if figure.name_source == "page":
+        hint = f"This picture has no printed caption. It is on page {figure.page_number}{where}."
+        return hint + _nearby_clause(figure)
+    if figure.name_source == "heading":
+        hint = (
+            f"This picture fills the page. Its name is the page heading, {subject}, "
+            f"not a caption of what the picture shows. It is on page {figure.page_number}{where}."
+        )
+        return hint + _nearby_clause(figure)
+    if figure.name_source == "map":
+        return f"Use this map when the lesson is about {subject}{where}."
     label = f" ({figure.figure_label})" if figure.figure_label else ""
     hint = f"Use this figure when the lesson is about {subject}{where}{label}."
     if figure.relevant_sentences:
         hint += " The textbook says: " + figure.relevant_sentences[0]
     elif figure.nearby_text:
-        snippet = normalize_space(figure.nearby_text)
-        if len(snippet) > 280:
-            snippet = snippet[:277].rstrip() + "..."
-        hint += " Nearby text: " + snippet
+        hint += _nearby_clause(figure)
     return hint
+
+
+def _nearby_clause(figure: TagInput) -> str:
+    if figure.relevant_sentences:
+        return ""
+    snippet = normalize_space(figure.nearby_text)
+    if not snippet:
+        return ""
+    if len(snippet) > 280:
+        snippet = snippet[:277].rstrip() + "..."
+    return " Nearby text: " + snippet

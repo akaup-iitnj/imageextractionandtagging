@@ -307,9 +307,13 @@ def test_page_text_names_an_image_that_has_no_caption(tmp_path):
     images = _figures(catalog)
     assert len(images) == 1
     assert images[0]["caption"] == ""
-    assert images[0]["title"] == "Root hair cells absorb water"
+    assert images[0]["title"] == "Image on page 1"
+    assert images[0]["name_source"] == "page"
     assert images[0]["chapter_title"] == "Document"
-    assert "root hair" in images[0]["tags"]
+    assert images[0]["tags"] == ["no-printed-caption"]
+    assert "no printed caption" in images[0]["placement_hint"]
+    assert "Root hair cells absorb water" in images[0]["nearby_text"]
+    assert "Root hair cells absorb water" in images[0]["placement_hint"]
 
 
 def test_unicode_caption_stays_in_the_tags(tmp_path):
@@ -322,6 +326,218 @@ def test_unicode_caption_stays_in_the_tags(tmp_path):
     assert image["file"].endswith("p001-figure-3-1.png")
     sidecar = json.loads((tmp_path / "out" / image["tags_file"]).read_text(encoding="utf-8"))
     assert sidecar["title"] == "भारत"
+
+
+def test_a_shared_credit_does_not_name_every_picture(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(72, 160, 250, 300), stream=_png((180, 40, 40), (200, 160)))
+    page.insert_image(fitz.Rect(280, 160, 480, 300), stream=_png((40, 80, 160), (200, 160)))
+    page.insert_text((72, 320), "Koalas Monument Valley, USA", fontsize=11)
+    page.insert_text((280, 320), "Koalas Monument Valley, USA", fontsize=11)
+    pdf = tmp_path / "credits.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert len(figures) == 2
+    assert {item["caption"] for item in figures} == {""}
+    assert {item["title"] for item in figures} == {"Image on page 1"}
+    assert all("Koalas" not in item["title"] for item in figures)
+
+
+def test_teacher_instructions_stay_out_of_the_title(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text(
+        (72, 80),
+        "Distribute copies of the Student Book. Ask students to look at the image.",
+        fontsize=12,
+    )
+    page.insert_image(fitz.Rect(72, 140, 420, 340), stream=_png((40, 120, 180), (400, 240)))
+    page.insert_text((72, 360), "This is Earth. Earth is our home in space.", fontsize=9)
+    pdf = tmp_path / "teacher.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figure = _figures(catalog)[0]
+    assert figure["title"].startswith("This is Earth")
+    assert "Distribute" not in figure["title"]
+    assert "Ask students" not in figure["caption"]
+
+
+def test_a_phone_line_is_not_a_caption(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(72, 160, 360, 280), stream=_png((20, 20, 20), (300, 80)))
+    page.insert_text((72, 300), "AUSTRALIA / NEW ZEALAND P +61 2 9057 9070", fontsize=10)
+    pdf = tmp_path / "contact.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figure = _figures(catalog)[0]
+    assert figure["caption"] == ""
+    assert figure["title"] == "Image on page 1"
+    assert "+61" not in figure["title"]
+
+
+def test_quiz_thumbnails_are_furniture(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    labels = ["1. 2.", "3. 4.", "5. 6."]
+    for index, label in enumerate(labels):
+        left = 72 + index * 150
+        page.insert_image(fitz.Rect(left, 160, left + 110, 250), stream=_png((40 + index * 40, 80, 90), (120, 90)))
+        page.insert_text((left, 268), label, fontsize=11)
+    page.insert_image(fitz.Rect(72, 360, 420, 520), stream=_png((20, 80, 140), (400, 200)))
+    page.insert_text((72, 536), "10", fontsize=11)
+    page.insert_text((72, 620), "Figure 1.1: A real lesson photo.", fontsize=12)
+    page.insert_image(fitz.Rect(72, 640, 420, 780), stream=_png((180, 80, 40), (400, 180)))
+    pdf = tmp_path / "quiz.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert len(figures) == 2
+    real = next(item for item in figures if item["figure_label"] == "Figure 1.1")
+    numbered = next(item for item in figures if item is not real)
+    assert real["figure_label"] == "Figure 1.1"
+    assert numbered["caption"] == ""
+    assert numbered["title"] == "Image on page 1"
+    choices = [item for item in catalog["decorations"] if item["decoration_kind"] == "choice"]
+    assert len(choices) == 3
+    assert all("not-a-lesson-figure" in item["tags"] for item in choices)
+
+
+def test_the_same_photo_is_one_file(tmp_path):
+    photo = _png((30, 90, 140), (240, 160))
+    document = fitz.open()
+    first = document.new_page()
+    first.insert_image(fitz.Rect(72, 160, 400, 360), stream=photo)
+    first.insert_text((72, 380), "Figure 1.1: The harbor.", fontsize=12)
+    second = document.new_page()
+    second.insert_image(fitz.Rect(72, 160, 400, 360), stream=photo)
+    pdf = tmp_path / "repeat.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert len(figures) == 1
+    assert figures[0]["caption"] == "Figure 1.1: The harbor."
+    assert [item["page"] for item in figures[0]["occurrences"]] == [1, 2]
+
+
+def test_a_full_page_picture_keeps_the_page_heading(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(0, 0, 595, 842), stream=_png((18, 52, 74), (600, 800)))
+    page.insert_text((72, 620), "How to sell to the public sector", fontsize=28)
+    page.insert_image(fitz.Rect(480, 36, 544, 100), stream=_png((20, 90, 40), (64, 64)))
+    page.insert_text((72, 700), "WWW.PUBLICSECTORNETWORK.CO", fontsize=12)
+    pdf = tmp_path / "cover.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert len(figures) == 1
+    assert figures[0]["title"] == "How to sell to the public sector"
+    assert figures[0]["name_source"] == "heading"
+    assert "not a caption of what the picture shows" in figures[0]["placement_hint"]
+    assert figures[0]["extraction"] == "full-page-scan"
+    assert catalog["summary"]["decoration_count"] == 1
+    assert "WWW." not in figures[0]["title"]
+
+
+def test_a_drawn_map_is_one_picture(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((72, 80), "Map of South America", fontsize=16)
+    page.draw_rect(fitz.Rect(140, 160, 400, 620), color=(0, 0, 0), width=3)
+    page.draw_line(fitz.Point(180, 200), fitz.Point(260, 560), color=(0, 0, 0), width=2)
+    for index in range(10):
+        left = 150 + index * 12
+        page.insert_image(
+            fitz.Rect(left, 300, left + 8, 340),
+            stream=_png((80, 80, 80), (20, 40)),
+        )
+    pdf = tmp_path / "map.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert len(figures) == 1
+    assert figures[0]["title"] == "Map of South America"
+    assert figures[0]["name_source"] == "map"
+    assert figures[0]["extraction"] == "rendered-region"
+    assert catalog["summary"]["decoration_count"] == 0
+    image = Image.open(tmp_path / "out" / figures[0]["file"]).convert("RGB")
+    assert image.width > 200 and image.height > 200
+
+
+def test_empty_frames_and_specks_are_omitted(tmp_path):
+    frame = Image.new("RGB", (200, 150), (255, 255, 255))
+    ImageDraw.Draw(frame).rounded_rectangle((4, 4, 195, 145), radius=16, outline=(0, 0, 0), width=4)
+    frame_bytes = io.BytesIO()
+    frame.save(frame_bytes, format="PNG")
+    speck_image = Image.new("RGB", (4, 4), (0, 0, 0))
+    speck_buffer = io.BytesIO()
+    speck_image.save(speck_buffer, format="PNG")
+    speck = speck_buffer.getvalue()
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(72, 120, 280, 280), stream=frame_bytes.getvalue())
+    page.insert_image(fitz.Rect(72, 300, 78, 306), stream=speck)
+    page.insert_image(fitz.Rect(72, 360, 360, 560), stream=_png((40, 90, 160), (320, 220)))
+    page.insert_text((72, 580), "Figure 1.1: A harbor.", fontsize=12)
+    pdf = tmp_path / "frames.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    assert catalog["summary"]["figure_count"] == 1
+    assert catalog["summary"]["decoration_count"] == 0
+    assert _figures(catalog)[0]["figure_label"] == "Figure 1.1"
+
+
+def test_large_headings_split_chapters_and_contents_lines_do_not(tmp_path):
+    document = fitz.open()
+    contents = document.new_page()
+    contents.insert_text((72, 80), "Chapter 1 Europe . . . . . . . . . . 3", fontsize=12)
+    contents.insert_text((72, 220), "A t a G lance", fontsize=28)
+    review = document.new_page()
+    review.insert_text((72, 72), "Chapter 5", fontsize=12)
+    review.insert_text((72, 100), "A list of what that chapter covered in the student book.", fontsize=12)
+    review.insert_image(fitz.Rect(72, 180, 320, 340), stream=_png((20, 80, 140), (240, 160)))
+    review.insert_text((72, 360), "Figure 5.1: A review photo.", fontsize=12)
+    europe = document.new_page()
+    europe.insert_text((72, 90), "Europe", fontsize=28)
+    europe.insert_image(fitz.Rect(72, 180, 360, 400), stream=_png((180, 40, 40), (300, 200)))
+    europe.insert_text((72, 420), "Figure 6.1: The Eiffel Tower.", fontsize=12)
+    africa = document.new_page()
+    africa.insert_text((72, 90), "Africa", fontsize=28)
+    africa.insert_image(fitz.Rect(72, 180, 360, 400), stream=_png((40, 140, 40), (300, 200)))
+    africa.insert_text((72, 420), "Figure 7.1: A lion.", fontsize=12)
+    pdf = tmp_path / "sections.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    titled = [(chapter["title"], chapter["start_page"], chapter["end_page"]) for chapter in catalog["chapters"]]
+    assert titled[0][0] == "At a Glance"
+    assert ("Europe", 3, 3) in titled
+    assert ("Africa", 4, 4) in titled
+    assert all("Chapter 5" not in title for title, _start, _end in titled)
+    assert all("." * 3 not in title for title, _start, _end in titled)
+    europe_chapter = next(chapter for chapter in catalog["chapters"] if chapter["title"] == "Europe")
+    assert europe_chapter["images"][0]["figure_label"] == "Figure 6.1"
+    assert europe_chapter["end_page"] == 3
 
 
 def test_replace_refuses_a_full_folder_until_asked(tmp_path):
@@ -347,7 +563,7 @@ def _heading_pdf(path: Path) -> None:
     document = fitz.open()
     try:
         title = document.new_page(width=595, height=842)
-        title.insert_text((72, 90), "Biology Notes", fontsize=20, fontname="helv")
+        title.insert_text((72, 90), "Biology Notes", fontsize=13, fontname="helv")
         title.insert_textbox(
             fitz.Rect(72, 120, 520, 180),
             "A short set of notes.",
@@ -362,7 +578,7 @@ def _heading_pdf(path: Path) -> None:
         air = document.new_page(width=595, height=842)
         air.insert_text((72, 90), "Chapter 2", fontsize=22, fontname="helv")
         air.insert_text((72, 120), "Air", fontsize=16, fontname="helv")
-        air.insert_image(fitz.Rect(100, 220, 400, 420), stream=photo)
+        air.insert_image(fitz.Rect(100, 220, 400, 420), stream=_png((80, 140, 90)))
         air.insert_text((100, 440), "Figure 2.1: Wind patterns.", fontsize=12, fontname="helv")
         document.save(path)
     finally:

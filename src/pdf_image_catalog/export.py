@@ -152,6 +152,7 @@ def _write_image(
         "nearby_text": asset.nearby_text,
         "relevant_sentences": asset.relevant_sentences,
         "extraction": asset.extraction,
+        "name_source": asset.name_source,
         "bbox": list(asset.occurrences[0].box),
         "width": asset.width,
         "height": asset.height,
@@ -190,7 +191,15 @@ def _decoration_tag(asset: ExtractedAsset) -> TagResult:
         "footer": "Repeated footer" if repeated else "Footer mark",
         "ornament": "Page ornament",
         "icon": "Callout icon",
+        "choice": "Quiz choice",
     }
+    if kind == "choice":
+        return TagResult(
+            title=titles["choice"],
+            tags=["choice", "decoration", "not-a-lesson-figure"],
+            description="A numbered or lettered answer choice, separate from the lesson figures.",
+            placement_hint="Do not use this as a lesson figure. It is a quiz thumbnail from the textbook.",
+        )
     if kind == "icon":
         description = "A small callout mark, such as a tip or warning icon, separate from the lesson figures."
         hint = "Do not use this as a lesson figure. It marks a tip, warning, or sidebar in the textbook."

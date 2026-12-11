@@ -1,5 +1,11 @@
+from pdf_image_catalog.chapters import collapse_tracking
 from pdf_image_catalog.textutil import (
     figure_filename,
+    is_choice_label,
+    is_contact_line,
+    is_contents_entry,
+    is_map_title,
+    is_teacher_instruction,
     parse_strong_caption,
     relevant_sentences,
     slug,
@@ -58,6 +64,24 @@ def test_a_sentence_that_mentions_a_figure_is_not_a_caption():
     assert parse_strong_caption("Figure 1.2 shows the folds") is None
     assert parse_strong_caption("The inner folds in Figure 1.2 are where the cell makes energy.") is None
     assert parse_strong_caption("Red blood cells.") is None
+
+
+def test_contents_contact_instructions_and_quiz_labels_are_not_captions():
+    assert is_contents_entry("Chapter 1 Where Do You Live? . . . . . . . . 13")
+    assert is_contact_line("AUSTRALIA / NEW ZEALAND P +61 2 9057 9070")
+    assert is_contact_line("WWW.PUBLICSECTORNETWORK.CO")
+    assert is_teacher_instruction("Distribute copies of the Student Book.")
+    assert is_teacher_instruction("Now ask students to look at the image.")
+    assert not is_teacher_instruction("This is Earth. Earth is our home in space.")
+    assert is_choice_label("3. 4.")
+    assert is_choice_label("4. a.")
+    assert not is_choice_label("Figure 1.1: A harbor.")
+    assert is_map_title("Map of South America")
+    assert not is_map_title("Maps help us find our way around.")
+    assert collapse_tracking("H istory and G eography") == "History and Geography"
+    assert collapse_tracking("A t a G lance") == "At a Glance"
+    assert collapse_tracking("Where Do You Live?") == "Where Do You Live?"
+    assert collapse_tracking("A simple animal cell") == "A simple animal cell"
 
 
 def test_filenames_are_ascii_and_keep_the_figure_number():

@@ -314,8 +314,10 @@
         el("p", { class: "hint" }, [image.placement_hint || ""]),
       ];
       if (image.caption) body.push(el("p", { class: "caption" }, [image.caption]));
+      const where = (image.occurrences || []).length > 1 ? `Pages ${pages}` : `Page ${image.page}`;
+      const named = image.name_source === "page" || image.name_source === "heading" ? " · No printed caption" : "";
       body.push(el("p", { class: "meta" }, [
-        furniture ? `Pages ${pages}` : `Page ${image.page} · ${labelFor(image.extraction)}`,
+        furniture ? `Pages ${pages}` : `${where} · ${labelFor(image.extraction)}${named}`,
       ]));
       if (image.context) {
         const details = el("details", {}, [

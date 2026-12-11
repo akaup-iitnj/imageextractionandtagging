@@ -49,7 +49,7 @@ output/
     repeated-header.tags.json
 ```
 
-Chapters come from the PDF outline when the file has one. Otherwise a line such as `Chapter 1` near the top of a page starts a chapter, and the next short line (`Water`, `Tissues`) becomes the folder name. Pages before the first chapter are front matter and do not get a folder unless they contain a figure.
+Chapters come from the PDF outline when the file has one. Otherwise a prominent line near the top of a page starts a chapter: `Chapter 1` plus a short subtitle (`Water`), or a large section title (`Europe`). A contents line with leader dots is not a chapter, and a body-sized `Chapter 5` in a review list is not one either. The next heading closes the previous chapter. Pages before the first chapter are front matter and do not get a folder unless they contain a figure.
 
 Each lesson figure is one PNG plus a sidecar `.tags.json` with the same base name. The PNG also stores the title, the placement hint, and the tags in its text metadata. File names are ASCII so the folders copy onto Windows. Captions and tags keep the original script, including Hindi.
 
@@ -87,9 +87,11 @@ Copy these modules, in this order:
 | `export.py` | Writes the chapter folders, sidecars, and `catalog.json`. |
 | `pipeline.py` | Runs the stages. `catalog_pdf` is the function to call. |
 
-A caption is a line such as `Figure 1.1: A simple animal cell.` or `Table C–6. Refrigerant Tank Color Coding`. A sentence that only mentions the figure (`As shown in Figure 1.1, ...` or `Table C–1 provides a list...`) stays out of the caption. Text on the far side of another figure, and a sentence that names a different figure, are not stored as this figure's nearby text. The chapter title is kept on `chapter_title` and is not repeated in `tags`. A sentence that cites this figure (`As shown in Figure 1.1, ...`) stays in `relevant_sentences`. A short label under an image, such as `Root hair cells.`, is kept when it has no figure number. A longer sentence set in smaller type directly under a photo, such as `The Border Grill Truck serves up gourmet tacos...`, is kept as that photo's caption. Body text at the normal size is not. A small square callout mark (a tip or warning icon) is stored with the page furniture, not as a lesson figure.
+A caption is a line such as `Figure 1.1: A simple animal cell.` or `Table C–6. Refrigerant Tank Color Coding`. A sentence that only mentions the figure (`As shown in Figure 1.1, ...` or `Table C–1 provides a list...`) stays out of the caption. Text on the far side of another figure, and a sentence that names a different figure, are not stored as this figure's nearby text. The chapter title is kept on `chapter_title` and is not repeated in `tags`. A sentence that cites this figure (`As shown in Figure 1.1, ...`) stays in `relevant_sentences`. A short label under an image, such as `Root hair cells.`, is kept when it has no figure number. A longer sentence set in smaller type directly under a photo, such as `The Border Grill Truck serves up gourmet tacos...`, is kept as that photo's caption. Body text at the normal size is not, and it is not used as the file name.
 
-The same small image in the top or bottom margin of many pages is written once under `decorations/` and tagged `not-a-lesson-figure`.
+A picture with no printed caption is named `Image on page N`. `name_source` is `page`, the tags are `no-printed-caption`, and `placement_hint` says there is no caption and quotes the nearby text. A line that is a phone number, email, or web address is not a caption. A line that tells the teacher what to do (`Distribute copies of the Student Book`) is not a caption. The same credit line is not given to every picture on the page. A full-page picture is named from the page heading (`name_source` `heading`); a logo on that page stays with the furniture. A page titled `Map of …` is rendered once and named from that title. The same photo on several pages is one file, and `occurrences` lists every page. Quiz thumbnails labeled `3. 4.` or `4. a.` are furniture, as are empty frames and specks of a few pixels.
+
+A small square callout mark (a tip or warning icon) is stored with the page furniture, not as a lesson figure. The same small image in the top or bottom margin of many pages is written once under `decorations/` and tagged `not-a-lesson-figure`.
 
 ## Swap in your own tagger
 
@@ -124,6 +126,6 @@ File names stay on the caption either way, so a model rename does not move the f
 ## Limits
 
 - A scanned textbook whose pages are each one image is kept as `full-page-scan`. This step does not cut figures out of a scan.
-- A diagram without a `Figure` / `Fig.` / `Plate` / `Table` caption is saved with the nearest paragraph as its name.
+- A picture with no printed caption is named `Image on page N`. The nearby paragraph stays in `placement_hint` and is not the file name.
 - Two chapters that start on the same PDF page share that page; the later chapter receives its figures.
 - Password-protected PDFs are refused.

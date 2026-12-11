@@ -123,6 +123,7 @@ class ExtractedAsset:
     width: int
     height: int
     image_sha256: str
+    name_source: str
     occurrences: list[Occurrence]
     chapter_title: str = ""
     chapter_index: int = 0
@@ -143,6 +144,7 @@ class TagInput:
     nearby_text: str
     relevant_sentences: list[str]
     extraction: str
+    name_source: str
     image_png: bytes
 
 

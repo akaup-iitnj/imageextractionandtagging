@@ -16,6 +16,7 @@ def _figure() -> TagInput:
         nearby_text="Cells are the basic units of living things.",
         relevant_sentences=["As shown in Figure 1.1, the membrane encloses the cytoplasm."],
         extraction="raster",
+        name_source="caption",
         image_png=b"\x89PNG\r\n",
     )
 

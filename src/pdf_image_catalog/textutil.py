@@ -167,6 +167,8 @@ def is_small_type_caption(text: str, font_size: float, body_size: float) -> bool
     """
 
     clean = normalize_space(text)
+    if not _can_be_printed_caption(clean):
+        return False
     if len(clean) < 8 or len(clean) > 240 or len(clean.split()) > 45:
         return False
     if body_size <= 0 or font_size <= 0:
@@ -180,12 +182,80 @@ def is_weak_caption(text: str) -> bool:
     clean = normalize_space(text)
     if parse_strong_caption(clean):
         return False
+    if not _can_be_printed_caption(clean):
+        return False
     if len(clean) < 3 or len(clean) > 90:
         return False
     lowered = clean.lower()
     if lowered.startswith(_WEAK_PREFIX):
         return False
     if len(clean.split()) > 12:
+        return False
+    return True
+
+
+def is_contents_entry(text: str) -> bool:
+    """A table-of-contents line, with leader dots and a page number."""
+
+    clean = normalize_space(text)
+    return re.search(r"\.{3,}|\u2026|(?:\.\s){3,}", clean) is not None
+
+
+_CONTACT_RE = re.compile(
+    r"(\+\d|\b\d{2,}[\s\-)]\d{3,}|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b|\bhttps?://|\bwww\.|\bABN\b)",
+    re.IGNORECASE,
+)
+
+_INSTRUCTION_RE = re.compile(
+    r"^(?:now[, ]+)?(?:ask|tell|have|help|encourage|remind|invite|distribute|point|explain|show|introduce)\b",
+    re.IGNORECASE,
+)
+
+# "3. 4." and "4. a." label a quiz thumbnail, not a figure.
+_CHOICE_RE = re.compile(
+    r"^(?:\d{1,2}\.?\s+){1,8}\d{1,2}\.?$"
+    r"|^\d{1,2}\.\s*[a-z]\.?$"
+    r"|^\d{1,2}\.?$"
+    r"|^(?:[a-z]\.?\s+){1,8}[a-z]\.?$",
+    re.IGNORECASE,
+)
+
+_MAP_TITLE_RE = re.compile(r"^maps?\s+of\s+\S", re.IGNORECASE)
+
+
+def is_contact_line(text: str) -> bool:
+    """A phone number, email, URL, or address line is page furniture."""
+
+    return _CONTACT_RE.search(normalize_space(text)) is not None
+
+
+def is_teacher_instruction(text: str) -> bool:
+    """A line that tells the teacher what to do, not what the picture shows."""
+
+    clean = normalize_space(text)
+    if _INSTRUCTION_RE.match(clean):
+        return True
+    lowered = clean.lower()
+    return "ask students" in lowered or "distribute copies" in lowered
+
+
+def is_choice_label(text: str) -> bool:
+    """A number or letter that marks a quiz choice, such as "3. 4." or "4. a."."""
+
+    return _CHOICE_RE.match(normalize_space(text)) is not None
+
+
+def is_map_title(text: str) -> bool:
+    """A page title such as "Map of South America", not a sentence about a map."""
+
+    clean = normalize_space(text)
+    if not (8 <= len(clean) <= 60) or clean.endswith("."):
+        return False
+    return _MAP_TITLE_RE.match(clean) is not None
+
+
+def _can_be_printed_caption(text: str) -> bool:
+    if is_contents_entry(text) or is_contact_line(text) or is_teacher_instruction(text):
         return False
     return True
 

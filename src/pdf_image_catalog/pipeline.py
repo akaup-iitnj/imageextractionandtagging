@@ -91,6 +91,7 @@ def _tag_input(asset: ExtractedAsset) -> TagInput:
         nearby_text=asset.nearby_text,
         relevant_sentences=asset.relevant_sentences,
         extraction=asset.extraction,
+        name_source=asset.name_source,
         image_png=asset.image_png,
     )
 
