@@ -26,6 +26,8 @@ _KIND = {
 # The separator after the figure number is a colon, dash, or a period that
 # ends the number. A dot inside "1.1" stays part of the number, so a sentence
 # such as "Figure 1.2 shows the cell" is not treated as a caption.
+# OpenStax prints "FIGURE 1.1 Title" with only a space. That is a caption too,
+# unless the next word is a verb ("Figure 1.2 shows").
 # A number may carry a section letter, as in "Figure C-3." or "Figure I-1." (hyphen or en dash).
 _NUMBER = r"(?:[a-z]{1,2}\s?[\u2013\u2014\-]\s?\d+(?:\.\d+)*|\d+(?:[.\-]\d+)+|\d+)"
 
@@ -47,6 +49,39 @@ _CAPTION_RE = re.compile(
     $
     """,
     re.IGNORECASE | re.VERBOSE,
+)
+
+_CAPTION_BARE_RE = re.compile(
+    r"""
+    ^\s*
+    (?P<kind>fig(?:ure)?|plate|diagram|photo(?:graph)?|illustration|chart|graph|map|image|table)
+    \.?\s+
+    (?P<num>"""
+    + _NUMBER
+    + r""")
+    \s+
+    (?P<title>\S.*)
+    $
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+# "Figure 1.2 shows the cell" mentions a figure. It is not a caption.
+_SENTENCE_AFTER = re.compile(
+    r"^(?:shows?|illustrates?|depicts?|provides?|presents?|contains?|appears?|demonstrates?|"
+    r"indicates?|describes?|explains?|gives?|lists?|see|sees|refers?|has|have|had|is|are|was|were|"
+    r"can|will|may|might|does|do|did|above|below|following|preceding)\b",
+    re.IGNORECASE,
+)
+
+_CREDIT_RE = re.compile(
+    r"\s*[\(\[]\s*(?:credit|credits|attribution|source|photo(?:graph)?|image)\s*:",
+    re.IGNORECASE,
+)
+
+_SECTION_LABEL_RE = re.compile(
+    r"^(?:quick launch|learning outcomes?|chapter outline|your turn|another lens|key terms|glance at)\b",
+    re.IGNORECASE,
 )
 
 _CAPTION_START = re.compile(
@@ -141,17 +176,53 @@ def parse_strong_caption(text: str) -> tuple[str, str] | None:
 
     clean = normalize_space(text)
     match = _CAPTION_RE.match(clean)
+    if match is None:
+        match = _CAPTION_BARE_RE.match(clean)
+        if match and _SENTENCE_AFTER.match(match.group("title")):
+            return None
     if not match:
         return None
     kind = _KIND[match.group("kind").lower()]
     number = match.group("num")
     label = f"{kind} {number}" if number else kind
-    title = match.group("title").strip().rstrip(".").strip()
-    if len(title) > 180:
-        return None
+    title = _title_without_credit(match.group("title") or "")
+    # A chapter-opening caption can be a whole paragraph. Keep it, and only
+    # shorten a title that has clearly run into the following section.
+    if len(title) > 900:
+        title = _clip_title(title, 240)
     if not title:
         title = label
     return label, title
+
+
+_URL_PAREN_RE = re.compile(r"\s*\(\s*https?://[^)]*\)", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_CLOSED_CREDIT_RE = re.compile(
+    r"\((?:credit|credits|attribution|source)\s*:[^)]*\)",
+    re.IGNORECASE,
+)
+
+
+def caption_is_finished(text: str) -> bool:
+    """True once a caption has closed its credit or attribution parenthesis."""
+
+    return _CLOSED_CREDIT_RE.search(normalize_space(text)) is not None
+
+
+def _title_without_credit(title: str) -> str:
+    """Drop a trailing credit and any parenthetical web address from the file name."""
+
+    title = _CREDIT_RE.split(title.strip(), maxsplit=1)[0]
+    title = _URL_PAREN_RE.sub("", title)
+    title = _URL_RE.sub("", title)
+    title = re.sub(r"[\s\-\u2013\u2014]*[\(\[]\s*$", "", title)
+    title = re.sub(r"\s{2,}", " ", title)
+    return title.strip().rstrip(".").strip()
+
+
+def _clip_title(title: str, limit: int) -> str:
+    cut = title[:limit].rsplit(" ", 1)[0].strip()
+    return cut or title[:limit].strip()
 
 
 def looks_like_caption_start(text: str) -> bool:
@@ -245,6 +316,12 @@ def is_choice_label(text: str) -> bool:
     return _CHOICE_RE.match(normalize_space(text)) is not None
 
 
+def is_section_label(text: str) -> bool:
+    """A textbook section heading, such as "Quick Launch" or "Learning Outcomes"."""
+
+    return _SECTION_LABEL_RE.match(normalize_space(text)) is not None
+
+
 def is_map_title(text: str) -> bool:
     """A page title such as "Map of South America", not a sentence about a map."""
 
@@ -254,8 +331,38 @@ def is_map_title(text: str) -> bool:
     return _MAP_TITLE_RE.match(clean) is not None
 
 
+_LICENSE_RE = re.compile(
+    r"^(?:you are free|creative commons|this work is licensed|all rights reserved)\b",
+    re.IGNORECASE,
+)
+_DANGLING_END_RE = re.compile(
+    r"\b(?:a|an|the|of|in|on|to|for|and|or|with|from|by|as|at|into|can|their|his|her|its|since|than)\s*$",
+    re.IGNORECASE,
+)
+_MID_SENTENCE_RE = re.compile(r"[a-z]{2,}[.?!]\s+\S")
+
+
+def is_caption_fragment(text: str) -> bool:
+    """A cut-off line from the paragraph, not a caption printed under the picture."""
+
+    clean = normalize_space(text)
+    if not clean or clean[0].islower():
+        return True
+    if _LICENSE_RE.match(clean):
+        return True
+    if clean[-1] in ",:;":
+        return True
+    if _DANGLING_END_RE.search(clean):
+        return True
+    if _MID_SENTENCE_RE.search(clean) and clean[-1] not in ".!?":
+        return True
+    return False
+
+
 def _can_be_printed_caption(text: str) -> bool:
     if is_contents_entry(text) or is_contact_line(text) or is_teacher_instruction(text):
+        return False
+    if is_section_label(text) or is_caption_fragment(text):
         return False
     return True
 

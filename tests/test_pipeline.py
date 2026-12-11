@@ -19,6 +19,18 @@ def _png(color, size=(80, 60)):
     return buffer.getvalue()
 
 
+def _worksheet():
+    """A light form. Thin rules must not be treated as a blank page texture."""
+
+    image = Image.new("RGB", (200, 260), (252, 252, 252))
+    draw = ImageDraw.Draw(image)
+    for top in range(30, 240, 28):
+        draw.line((16, top, 184, top), fill=(20, 20, 20), width=2)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def _figures(catalog):
     return [image for chapter in catalog["chapters"] for image in chapter["images"]]
 
@@ -413,6 +425,77 @@ def test_quiz_thumbnails_are_furniture(tmp_path):
     assert all("not-a-lesson-figure" in item["tags"] for item in choices)
 
 
+def test_openstax_figure_line_names_the_photo_and_drops_the_credit(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(72, 120, 360, 360), stream=_png((40, 80, 160), (320, 240)))
+    page.insert_text((72, 378), "FIGURE 1.2 Selena Gomez (credit: \"Selena Gomez\"", fontsize=9)
+    page.insert_text((72, 392), "by jenniferlinneaphotography/flickr, CC BY 2.0)", fontsize=9)
+    page.insert_image(fitz.Rect(72, 460, 280, 560), stream=_png((180, 40, 40), (200, 100)))
+    page.insert_text((72, 576), "Quick Launch: Start with a Thesis Statement", fontsize=11)
+    pdf = tmp_path / "openstax.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert len(figures) == 2
+    named = next(item for item in figures if item["figure_label"] == "Figure 1.2")
+    assert named["title"] == "Selena Gomez"
+    assert "credit" in named["caption"].lower()
+    assert "credit" not in named["title"].lower()
+    other = next(item for item in figures if item is not named)
+    assert other["caption"] == ""
+    assert "Quick Launch" not in other["title"]
+
+
+def test_the_paragraph_after_a_credit_is_not_part_of_the_caption(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(72, 80, 520, 300), stream=_png((40, 80, 160), (480, 220)))
+    page.insert_text((72, 318), "FIGURE 2.4 This map shows the Trail of Tears", fontsize=9)
+    page.insert_text(
+        (72, 332),
+        '(credit: "Trails of Tears" by Nikator/Wikimedia Commons, Public Domain)',
+        fontsize=9,
+    )
+    page.insert_text(
+        (72, 360),
+        "Oppression is not just a historical problem in this chapter.",
+        fontsize=9,
+    )
+    pdf = tmp_path / "caption-then-body.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figure = _figures(catalog)[0]
+    assert figure["figure_label"] == "Figure 2.4"
+    assert "Oppression" not in figure["caption"]
+    assert "credit" in figure["caption"].lower()
+    assert "credit" not in figure["title"].lower()
+
+
+def test_a_second_picture_on_a_full_page_stays_a_figure(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(0, 0, 595, 842), stream=_png((18, 52, 74), (600, 800)))
+    page.insert_text((72, 80), "Writing Guide", fontsize=28)
+    page.insert_image(fitz.Rect(72, 200, 420, 480), stream=_png((180, 40, 40), (400, 280)))
+    page.insert_text((80, 500), "FIGURE 1.1 Students posting online", fontsize=11)
+    page.insert_image(fitz.Rect(500, 40, 560, 80), stream=_png((20, 90, 40), (64, 40)))
+    pdf = tmp_path / "cover.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    labels = {item["figure_label"] for item in figures}
+    assert "Figure 1.1" in labels
+    assert catalog["summary"]["figure_count"] == 2
+    assert catalog["summary"]["decoration_count"] == 1
+
+
 def test_the_same_photo_is_one_file(tmp_path):
     photo = _png((30, 90, 140), (240, 160))
     document = fitz.open()
@@ -479,6 +562,63 @@ def test_a_drawn_map_is_one_picture(tmp_path):
     assert catalog["summary"]["decoration_count"] == 0
     image = Image.open(tmp_path / "out" / figures[0]["file"]).convert("RGB")
     assert image.width > 200 and image.height > 200
+
+
+def test_a_cut_off_line_does_not_name_the_picture(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(72, 80, 280, 220), stream=_png((30, 90, 40), (200, 140)))
+    page.insert_text((72, 240), "kind of home do you live in?", fontsize=9)
+    pdf = tmp_path / "fragment.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figure = _figures(catalog)[0]
+    assert figure["title"] == "Image on page 1"
+    assert figure["caption"] == ""
+
+
+def test_a_blank_page_texture_is_omitted(tmp_path):
+    blank = Image.new("RGB", (400, 500), (248, 248, 246))
+    buffer = io.BytesIO()
+    blank.save(buffer, format="PNG")
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(0, 0, 595, 842), stream=buffer.getvalue())
+    page.insert_image(fitz.Rect(40, 180, 250, 360), stream=_png((180, 40, 40), (220, 180)))
+    page.insert_text((40, 160), "Study where you want", fontsize=28)
+    page.insert_image(fitz.Rect(300, 180, 520, 460), stream=_worksheet())
+    page.insert_text((300, 480), "Figure 2.1: Personal goals.", fontsize=11)
+    pdf = tmp_path / "texture.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    labels = {item["figure_label"] for item in figures}
+    assert "Figure 2.1" in labels
+    assert all(item["title"] != "Study where you want" for item in figures)
+    assert catalog["summary"]["figure_count"] == 2
+
+
+def test_a_flat_drop_shadow_is_omitted(tmp_path):
+    shadow = Image.new("RGB", (300, 200), (255, 255, 255))
+    ImageDraw.Draw(shadow).rectangle((40, 40, 260, 160), fill=(8, 8, 8))
+    buffer = io.BytesIO()
+    shadow.save(buffer, format="PNG")
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(72, 80, 400, 300), stream=buffer.getvalue())
+    page.insert_image(fitz.Rect(72, 340, 280, 500), stream=_png((40, 80, 160), (200, 140)))
+    page.insert_text((72, 520), "Figure 1.1: A harbor.", fontsize=12)
+    pdf = tmp_path / "shadow.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    assert catalog["summary"]["figure_count"] == 1
+    assert _figures(catalog)[0]["figure_label"] == "Figure 1.1"
 
 
 def test_empty_frames_and_specks_are_omitted(tmp_path):

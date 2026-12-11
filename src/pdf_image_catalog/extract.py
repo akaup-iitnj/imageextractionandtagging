@@ -35,6 +35,7 @@ from pdf_image_catalog.models import (
     TextBlock,
 )
 from pdf_image_catalog.textutil import (
+    caption_is_finished,
     is_choice_label,
     is_contact_line,
     is_contents_entry,
@@ -126,7 +127,14 @@ def _assets_on_page(
     zoom: float,
 ) -> tuple[list[ExtractedAsset], list[ExtractedAsset], list[str]]:
     warnings: list[str] = []
-    kept = [image for image in page.images if not _is_speck(image) and not _is_empty_frame(image)]
+    kept = [
+        image
+        for image in page.images
+        if not _is_speck(image)
+        and not _is_empty_frame(image)
+        and not _is_blank_field(image)
+        and not _is_flat_shadow(image)
+    ]
     map_figure = _render_map(document, page, kept, zoom, warnings)
     if map_figure is not None:
         kept = [image for image in kept if not _is_map_shard(image)]
@@ -242,6 +250,7 @@ def _render_unpaired_captions(
         parsed = parse_strong_caption(text.text)
         if not parsed:
             continue
+        label, _title = parsed
         region = _region_for_caption(text, texts, page)
         if region is None:
             continue
@@ -256,6 +265,9 @@ def _render_unpaired_captions(
             others = [item.box for index, item in enumerate(content) if index != inside[0]]
             stubs[inside[0]] = _figure_from_raster(content[inside[0]], page, text.text, others)
             used_text.add(text_index)
+            continue
+        # A text table is not a picture. Do not photograph the paragraph under it.
+        if label.startswith("Table"):
             continue
         try:
             image = _trim_margin(_render_clip(pdf_page, region, zoom))
@@ -628,6 +640,9 @@ def _caption_continues(left: TextBlock, right: TextBlock) -> bool:
         return False
     if parse_strong_caption(right.text) or looks_like_chapter_heading(right.text):
         return False
+    # The credit parenthesis closes the caption. The next paragraph is body text.
+    if caption_is_finished(left.text):
+        return False
     if right.text[:1].isupper() and left.text.endswith("."):
         return False
     return True
@@ -662,7 +677,12 @@ def _body_font_size(texts: list[TextBlock]) -> float:
 def _caption_score(image: Box, text: TextBlock, page: PageContent, body_size: float) -> float | None:
     if looks_like_chapter_heading(text.text):
         return None
-    if is_contents_entry(text.text) or is_contact_line(text.text) or is_teacher_instruction(text.text):
+    if is_contents_entry(text.text):
+        return None
+    # A real caption often cites a web address. A phone line or a teacher
+    # instruction does not, and those still are not captions.
+    strong = parse_strong_caption(text.text) is not None
+    if not strong and (is_contact_line(text.text) or is_teacher_instruction(text.text)):
         return None
     # A large heading names the page. It does not caption the logo beside it.
     if (
@@ -681,9 +701,8 @@ def _caption_score(image: Box, text: TextBlock, page: PageContent, body_size: fl
     padded = image.expand_x(24, page.box)
     if _overlap_x(image, text.box) < 0.25 and _overlap_x(padded, text.box) < 0.25:
         return None
-    if is_map_title(text.text) and parse_strong_caption(text.text) is None:
+    if is_map_title(text.text) and not strong:
         return None
-    strong = parse_strong_caption(text.text) is not None
     small = (
         below is not None
         and below <= 18
@@ -859,6 +878,51 @@ def _page_text(blocks: list[TextBlock]) -> str:
     return "\n".join(block.text for block in ordered)
 
 
+def _is_flat_shadow(image: RasterImage) -> bool:
+    """A flat black shape on white, such as a cover drop shadow."""
+
+    if image.width < 40 or image.height < 40:
+        return False
+    try:
+        picture = Image.open(io.BytesIO(image.png)).convert("L")
+    except Exception:
+        return False
+    histogram = picture.histogram()
+    total = picture.size[0] * picture.size[1]
+    dark_count = sum(histogram[:40])
+    if total <= 0 or dark_count == 0:
+        return False
+    dark = dark_count / total
+    white = sum(histogram[230:]) / total
+    if not (0.15 <= dark <= 0.55 and white > 0.25):
+        return False
+    mean = sum(index * histogram[index] for index in range(40)) / dark_count
+    variance = sum(histogram[index] * (index - mean) ** 2 for index in range(40)) / dark_count
+    return variance < 9
+
+
+def _is_blank_field(image: RasterImage) -> bool:
+    """A nearly uniform light field, such as a paper texture behind a cover."""
+
+    if image.width < 40 or image.height < 40:
+        return False
+    try:
+        picture = Image.open(io.BytesIO(image.png)).convert("L")
+    except Exception:
+        return False
+    # Thin type on a form is still ink. A paper texture has almost none.
+    ink = sum(picture.histogram()[:180])
+    if ink >= 800:
+        return False
+    small = picture.resize((24, 24))
+    values = list(small.get_flattened_data())
+    mean = sum(values) / len(values)
+    if mean < 225:
+        return False
+    variance = sum((value - mean) ** 2 for value in values) / len(values)
+    return variance < 64
+
+
 def _is_speck(image: RasterImage) -> bool:
     """A few pixels, or a hairline, is not a picture and not worth storing."""
 
@@ -1001,7 +1065,9 @@ def _is_quiz_choice(figure: ExtractedAsset) -> bool:
 
 
 def _beside_full_page(image: RasterImage, page: PageContent) -> bool:
-    return image.box.area < page.width * page.height * 0.25
+    """A small logo sitting on a full-page picture, not a second photograph."""
+
+    return image.box.width <= 140 and image.box.height <= 90
 
 
 def _has_strong_caption(image: RasterImage, texts: list[TextBlock], page: PageContent) -> bool:
