@@ -1,0 +1,739 @@
+"""Read a PDF page by page and pull out every figure.
+
+For each page this stage:
+
+1. Reads text blocks and embedded images with their positions.
+2. Sets aside margin art (logos, running headers) so it is not offered as a
+   lesson figure.
+3. Pairs each remaining image with the caption above or below it.
+4. When a caption has no embedded image, renders that region of the page.
+   That is how vector diagrams, which are drawn rather than stored as photos,
+   still become files.
+
+The caption, the sentences that cite the figure, and the rest of the page
+travel with the file.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+from collections import defaultdict
+
+import pymupdf as fitz
+from PIL import Image
+
+from pdf_image_catalog.chapters import looks_like_chapter_heading
+from pdf_image_catalog.models import (
+    Box,
+    CatalogError,
+    ExtractedAsset,
+    Occurrence,
+    PageContent,
+    RasterImage,
+    TextBlock,
+)
+from pdf_image_catalog.textutil import (
+    is_weak_caption,
+    looks_like_caption_start,
+    normalize_space,
+    parse_strong_caption,
+    relevant_sentences,
+    same_caption,
+)
+
+def open_pdf(path: str) -> fitz.Document:
+    try:
+        document = fitz.open(path)
+    except Exception as exc:
+        raise CatalogError(f"Could not open this file as a PDF ({exc}).") from exc
+    if getattr(document, "needs_pass", False):
+        document.close()
+        raise CatalogError(
+            "This PDF is password-protected. Remove the password and try again."
+        )
+    if document.page_count == 0:
+        document.close()
+        raise CatalogError("This PDF has no pages.")
+    return document
+
+
+def read_pages(document: fitz.Document) -> tuple[list[PageContent], list[str]]:
+    warnings: list[str] = []
+    pages: list[PageContent] = []
+    for index in range(document.page_count):
+        page = document[index]
+        if page.rotation:
+            page.remove_rotation()
+        label = page.get_label() or str(index + 1)
+        texts = _text_blocks(page)
+        images, page_warnings = _raster_images(document, page, index + 1)
+        warnings.extend(page_warnings)
+        pages.append(
+            PageContent(
+                page_number=index + 1,
+                page_label=label,
+                width=float(page.rect.width),
+                height=float(page.rect.height),
+                texts=texts,
+                images=images,
+            )
+        )
+    return pages, warnings
+
+
+def extract_assets(
+    document: fitz.Document,
+    pages: list[PageContent],
+    *,
+    zoom: float = 2.0,
+) -> tuple[list[ExtractedAsset], list[str]]:
+    warnings: list[str] = []
+    counts = _page_counts(pages)
+    page_count = len(pages)
+    figures: list[ExtractedAsset] = []
+    decorations: list[ExtractedAsset] = []
+    for page in pages:
+        page_figures, page_decorations, page_warnings = _assets_on_page(
+            document,
+            page,
+            counts,
+            page_count,
+            zoom,
+        )
+        figures.extend(page_figures)
+        decorations.extend(page_decorations)
+        warnings.extend(page_warnings)
+    figures.sort(key=_asset_sort)
+    grouped = _group_decorations(decorations)
+    return figures + grouped, warnings
+
+
+def _assets_on_page(
+    document: fitz.Document,
+    page: PageContent,
+    counts: dict[str, int],
+    page_count: int,
+    zoom: float,
+) -> tuple[list[ExtractedAsset], list[ExtractedAsset], list[str]]:
+    warnings: list[str] = []
+    content: list[RasterImage] = []
+    decorations: list[ExtractedAsset] = []
+    for image in page.images:
+        if _is_full_page(image, page):
+            content.append(image)
+            continue
+        kind = _decoration_kind(image, page, counts, page_count)
+        if kind:
+            decorations.append(_decoration_asset(image, page, kind))
+        else:
+            content.append(image)
+
+    texts = _merge_caption_blocks(page.texts)
+    stubs, used_text = _pair_images(content, texts, page)
+    renders = _render_unpaired_captions(
+        document,
+        page,
+        texts,
+        content,
+        used_text,
+        stubs,
+        zoom,
+        warnings,
+    )
+    figures = list(stubs.values()) + renders
+    for figure in figures:
+        if figure.extraction == "raster" and _is_full_page_box(figure, page):
+            figure.extraction = "full-page-scan"
+    return figures, decorations, warnings
+
+
+def _pair_images(
+    images: list[RasterImage],
+    texts: list[TextBlock],
+    page: PageContent,
+) -> tuple[dict[int, ExtractedAsset], set[int]]:
+    candidates: list[tuple[float, int, int, TextBlock]] = []
+    for image_index, image in enumerate(images):
+        for text_index, text in enumerate(texts):
+            score = _caption_score(image.box, text, page)
+            if score is not None:
+                candidates.append((score, image_index, text_index, text))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    assigned: dict[int, tuple[int, TextBlock]] = {}
+    used_text: set[int] = set()
+    for _score, image_index, text_index, text in candidates:
+        if image_index in assigned or text_index in used_text:
+            continue
+        assigned[image_index] = (text_index, text)
+        used_text.add(text_index)
+
+    stubs: dict[int, ExtractedAsset] = {}
+    for image_index, image in enumerate(images):
+        caption_block = assigned.get(image_index)
+        text = caption_block[1] if caption_block else None
+        stubs[image_index] = _figure_from_raster(image, page, text.text if text else "")
+    return stubs, used_text
+
+
+def _render_unpaired_captions(
+    document: fitz.Document,
+    page: PageContent,
+    texts: list[TextBlock],
+    content: list[RasterImage],
+    used_text: set[int],
+    stubs: dict[int, ExtractedAsset],
+    zoom: float,
+    warnings: list[str],
+) -> list[ExtractedAsset]:
+    renders: list[ExtractedAsset] = []
+    pdf_page = document[page.page_number - 1]
+    for text_index, text in enumerate(texts):
+        if text_index in used_text:
+            continue
+        parsed = parse_strong_caption(text.text)
+        if not parsed:
+            continue
+        region = _region_for_caption(text, texts, page)
+        if region is None:
+            continue
+        inside = [
+            index
+            for index, image in enumerate(content)
+            if index in stubs
+            and not stubs[index].caption
+            and _mostly_inside(image.box, region)
+        ]
+        if len(inside) == 1 and _coverage(content[inside[0]].box, region) >= 0.55:
+            stubs[inside[0]] = _figure_from_raster(content[inside[0]], page, text.text)
+            used_text.add(text_index)
+            continue
+        try:
+            image = _trim_margin(_render_clip(pdf_page, region, zoom))
+        except Exception as exc:
+            warnings.append(
+                f"Page {page.page_number}: could not render a figure region ({exc.__class__.__name__})."
+            )
+            continue
+        png, digest, width, height = _encode(image)
+        label, title = parsed
+        context = _page_text(page.texts)
+        asset = _make_asset(
+            role="figure",
+            extraction="rendered-region",
+            decoration_kind=None,
+            caption=normalize_space(text.text),
+            figure_label=label,
+            title=title,
+            context=context,
+            nearby=_nearby(page.texts, region, text.text),
+            relevant=relevant_sentences(context, text.text, label),
+            png=png,
+            width=width,
+            height=height,
+            digest=digest,
+            occurrence=Occurrence(page.page_number, page.page_label, region.rounded()),
+        )
+        renders.append(asset)
+        for index in inside:
+            stubs.pop(index, None)
+        used_text.add(text_index)
+    return renders
+
+
+def _figure_from_raster(image: RasterImage, page: PageContent, caption_text: str) -> ExtractedAsset:
+    parsed = parse_strong_caption(caption_text) if caption_text else None
+    if parsed:
+        label, title = parsed
+        caption = normalize_space(caption_text)
+    elif caption_text and is_weak_caption(caption_text):
+        label = None
+        caption = normalize_space(caption_text)
+        title = caption.rstrip(".").strip()
+    else:
+        label = None
+        caption = ""
+        title = _title_from_nearby(page, image.box)
+    context = _page_text(page.texts)
+    return _make_asset(
+        role="figure",
+        extraction="raster",
+        decoration_kind=None,
+        caption=caption,
+        figure_label=label,
+        title=title,
+        context=context,
+        nearby=_nearby(page.texts, image.box, caption),
+        relevant=relevant_sentences(context, caption, label),
+        png=image.png,
+        width=image.width,
+        height=image.height,
+        digest=image.image_sha256,
+        occurrence=Occurrence(page.page_number, page.page_label, image.box.rounded()),
+    )
+
+
+def _decoration_asset(image: RasterImage, page: PageContent, kind: str) -> ExtractedAsset:
+    return _make_asset(
+        role="decoration",
+        extraction="raster",
+        decoration_kind=kind,
+        caption="",
+        figure_label=None,
+        title="",
+        context="",
+        nearby="",
+        relevant=[],
+        png=image.png,
+        width=image.width,
+        height=image.height,
+        digest=image.image_sha256,
+        occurrence=Occurrence(page.page_number, page.page_label, image.box.rounded()),
+    )
+
+
+def _make_asset(
+    *,
+    role: str,
+    extraction: str,
+    decoration_kind: str | None,
+    caption: str,
+    figure_label: str | None,
+    title: str,
+    context: str,
+    nearby: str,
+    relevant: list[str],
+    png: bytes,
+    width: int,
+    height: int,
+    digest: str,
+    occurrence: Occurrence,
+) -> ExtractedAsset:
+    return ExtractedAsset(
+        role=role,
+        extraction=extraction,
+        decoration_kind=decoration_kind,
+        caption=caption,
+        figure_label=figure_label,
+        title=title,
+        context=context,
+        nearby_text=nearby,
+        relevant_sentences=relevant,
+        image_png=png,
+        width=width,
+        height=height,
+        image_sha256=digest,
+        occurrences=[occurrence],
+    )
+
+
+def _text_blocks(page: fitz.Page) -> list[TextBlock]:
+    try:
+        data = page.get_text("dict", sort=True)
+    except TypeError:
+        data = page.get_text("dict")
+    blocks: list[TextBlock] = []
+    for block in data.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        lines: list[str] = []
+        max_size = 0.0
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            lines.append("".join(span.get("text", "") for span in spans))
+            for span in spans:
+                max_size = max(max_size, float(span.get("size", 0)))
+        text = normalize_space(" ".join(lines))
+        if not text:
+            continue
+        x0, y0, x1, y1 = block["bbox"]
+        blocks.append(TextBlock(Box(x0, y0, x1, y1), text, max_size or 11.0))
+    return blocks
+
+
+def _raster_images(
+    document: fitz.Document,
+    page: fitz.Page,
+    page_number: int,
+) -> tuple[list[RasterImage], list[str]]:
+    warnings: list[str] = []
+    masks = _soft_masks(page)
+    found: list[RasterImage] = []
+    try:
+        info_list = page.get_image_info(xrefs=True)
+    except TypeError:
+        info_list = page.get_image_info()
+    seen: set[tuple] = set()
+    for info in info_list:
+        xref = int(info.get("xref") or 0)
+        if xref and xref in masks:
+            continue
+        bbox = info.get("bbox")
+        if not bbox:
+            continue
+        box = Box(*[float(value) for value in bbox])
+        key = (xref, round(box.x0, 1), round(box.y0, 1), round(box.x1, 1), round(box.y1, 1))
+        if key in seen:
+            continue
+        seen.add(key)
+        if xref <= 0:
+            continue
+        try:
+            image = _load_xref_image(document, xref)
+        except Exception as exc:
+            warnings.append(
+                f"Page {page_number}: skipped an embedded image ({exc.__class__.__name__})."
+            )
+            continue
+        png, digest, width, height = _encode(image)
+        found.append(RasterImage(box, xref, png, width, height, digest))
+    _add_inline_images(page, found, page_number, warnings)
+    return found, warnings
+
+
+def _add_inline_images(
+    page: fitz.Page,
+    found: list[RasterImage],
+    page_number: int,
+    warnings: list[str],
+) -> None:
+    try:
+        data = page.get_text("dict")
+    except Exception:
+        return
+    for block in data.get("blocks", []):
+        if block.get("type") != 1 or not block.get("image"):
+            continue
+        box = Box(*[float(value) for value in block["bbox"]])
+        if any(_iou(box, image.box) > 0.85 for image in found):
+            continue
+        try:
+            image = Image.open(io.BytesIO(block["image"])).convert("RGB")
+        except Exception as exc:
+            warnings.append(
+                f"Page {page_number}: skipped an inline image ({exc.__class__.__name__})."
+            )
+            continue
+        png, digest, width, height = _encode(image)
+        found.append(RasterImage(box, 0, png, width, height, digest))
+
+
+def _soft_masks(page: fitz.Page) -> set[int]:
+    masks: set[int] = set()
+    try:
+        items = page.get_images(full=True)
+    except Exception:
+        return masks
+    for item in items:
+        if len(item) > 1 and item[1]:
+            masks.add(int(item[1]))
+    return masks
+
+
+def _load_xref_image(document: fitz.Document, xref: int) -> Image.Image:
+    info = document.extract_image(xref)
+    try:
+        return Image.open(io.BytesIO(info["image"])).convert("RGB")
+    except Exception:
+        pixmap = fitz.Pixmap(document, xref)
+        if pixmap.colorspace and pixmap.colorspace.n not in (1, 3):
+            pixmap = fitz.Pixmap(fitz.csRGB, pixmap)
+        return Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
+
+
+def _encode(image: Image.Image) -> tuple[bytes, str, int, int]:
+    rgb = image.convert("RGB")
+    digest = hashlib.sha256(rgb.tobytes()).hexdigest()
+    buffer = io.BytesIO()
+    rgb.save(buffer, format="PNG")
+    return buffer.getvalue(), digest, rgb.width, rgb.height
+
+
+def _trim_margin(image: Image.Image) -> Image.Image:
+    """Drop the empty page margin around a rendered diagram."""
+
+    rgb = image.convert("RGB")
+    mask = rgb.convert("L").point(lambda value: 255 if value < 242 else 0)
+    bbox = mask.getbbox()
+    if not bbox:
+        return rgb
+    pad = 12
+    return rgb.crop(
+        (
+            max(0, bbox[0] - pad),
+            max(0, bbox[1] - pad),
+            min(rgb.width, bbox[2] + pad),
+            min(rgb.height, bbox[3] + pad),
+        )
+    )
+
+
+def _render_clip(page: fitz.Page, region: Box, zoom: float) -> Image.Image:
+    matrix = fitz.Matrix(zoom, zoom)
+    pixmap = page.get_pixmap(
+        matrix=matrix,
+        clip=fitz.Rect(region.x0, region.y0, region.x1, region.y1),
+        alpha=False,
+        annots=False,
+    )
+    return Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
+
+
+def _merge_caption_blocks(blocks: list[TextBlock]) -> list[TextBlock]:
+    ordered = sorted(blocks, key=lambda block: (block.box.y0, block.box.x0))
+    merged: list[TextBlock] = []
+    index = 0
+    while index < len(ordered):
+        current = ordered[index]
+        end = index
+        if parse_strong_caption(current.text) or looks_like_caption_start(current.text):
+            while (
+                end + 1 < len(ordered)
+                and end - index < 3
+                and _caption_continues(ordered[end], ordered[end + 1])
+            ):
+                end += 1
+            if end > index:
+                current = _combine_blocks(ordered[index : end + 1])
+        merged.append(current)
+        index = end + 1
+    return merged
+
+
+def _caption_continues(left: TextBlock, right: TextBlock) -> bool:
+    gap = right.box.y0 - left.box.y1
+    if gap < -2 or gap > 12:
+        return False
+    if _overlap_x(left.box, right.box) < 0.4:
+        return False
+    if parse_strong_caption(right.text) or looks_like_chapter_heading(right.text):
+        return False
+    if right.text[:1].isupper() and left.text.endswith("."):
+        return False
+    return True
+
+
+def _combine_blocks(blocks: list[TextBlock]) -> TextBlock:
+    text = normalize_space(" ".join(block.text for block in blocks))
+    box = Box(
+        min(block.box.x0 for block in blocks),
+        min(block.box.y0 for block in blocks),
+        max(block.box.x1 for block in blocks),
+        max(block.box.y1 for block in blocks),
+    )
+    size = max(block.font_size for block in blocks)
+    return TextBlock(box, text, size)
+
+
+def _caption_score(image: Box, text: TextBlock, page: PageContent) -> float | None:
+    if looks_like_chapter_heading(text.text):
+        return None
+    below = _gap_below(image, text.box)
+    above = _gap_above(image, text.box)
+    if below is None and above is None:
+        return None
+    gap = below if below is not None else above
+    assert gap is not None
+    if gap > 80:
+        return None
+    padded = image.expand_x(24, page.box)
+    if _overlap_x(image, text.box) < 0.25 and _overlap_x(padded, text.box) < 0.25:
+        return None
+    strong = parse_strong_caption(text.text) is not None
+    weak = below is not None and below <= 22 and is_weak_caption(text.text)
+    if not strong and not weak:
+        return None
+    score = 10.0 if strong else 4.0
+    if below is not None:
+        score += 3
+    score -= gap / 20
+    return score
+
+
+def _region_for_caption(caption: TextBlock, texts: list[TextBlock], page: PageContent) -> Box | None:
+    ceilings = [
+        block.box.y1
+        for block in texts
+        if block is not caption
+        and block.box.y1 <= caption.box.y0 + 1
+        and _overlap_x(block.box, caption.box) >= 0.2
+    ]
+    x0, x1 = _column_bounds(caption, texts)
+    if ceilings and caption.box.y0 - max(ceilings) >= 40:
+        region = Box(x0, max(ceilings) + 2, x1, caption.box.y0 - 2)
+        return region.clamp(page.box)
+    floors = [
+        block.box.y0
+        for block in texts
+        if block is not caption
+        and block.box.y0 >= caption.box.y1 - 1
+        and _overlap_x(block.box, caption.box) >= 0.2
+    ]
+    if not floors or min(floors) - caption.box.y1 < 40:
+        return None
+    region = Box(x0, caption.box.y1 + 2, x1, min(floors) - 2)
+    return region.clamp(page.box)
+
+
+def _column_bounds(caption: TextBlock, texts: list[TextBlock]) -> tuple[float, float]:
+    """Use the text column, not the caption line, so a wide diagram is not cropped."""
+
+    peers = [caption.box]
+    peers.extend(
+        block.box
+        for block in texts
+        if block is not caption and _overlap_x(block.box, caption.box) >= 0.15
+    )
+    return min(box.x0 for box in peers) - 6, max(box.x1 for box in peers) + 6
+
+
+def _nearby(texts: list[TextBlock], box: Box, caption: str) -> str:
+    above = [
+        block
+        for block in texts
+        if block.box.y1 <= box.y0 + 4 and not same_caption(block.text, caption)
+    ]
+    below = [
+        block
+        for block in texts
+        if block.box.y0 >= box.y1 - 4 and not same_caption(block.text, caption)
+    ]
+    parts: list[str] = []
+    if above:
+        parts.append(max(above, key=lambda block: block.box.y1).text)
+    if below:
+        parts.append(min(below, key=lambda block: block.box.y0).text)
+    return "\n".join(parts)
+
+
+def _title_from_nearby(page: PageContent, box: Box) -> str:
+    nearby = _nearby(page.texts, box, "")
+    text = normalize_space(nearby)
+    if not text:
+        return f"Image on page {page.page_number}"
+    sentence = text.split("\n")[0]
+    words = sentence.split()
+    if len(words) > 14:
+        sentence = " ".join(words[:14])
+    return sentence.rstrip(".")
+
+
+def _page_text(blocks: list[TextBlock]) -> str:
+    ordered = sorted(blocks, key=lambda block: (round(block.box.y0 / 6) * 6, block.box.x0))
+    return "\n".join(block.text for block in ordered)
+
+
+def _decoration_kind(
+    image: RasterImage,
+    page: PageContent,
+    counts: dict[str, int],
+    page_count: int,
+) -> str | None:
+    if image.width < 16 or image.height < 16 or image.box.width < 8 or image.box.height < 8:
+        return "ornament"
+    if image.box.height < 6 and image.box.width > page.width * 0.45:
+        return "ornament"
+    in_header = image.box.y1 <= page.height * 0.12
+    in_footer = image.box.y0 >= page.height * 0.88
+    if not in_header and not in_footer:
+        return None
+    displayed_small = image.box.width <= 140 and image.box.height <= 80
+    repeated = counts[image.image_sha256] >= 3 or (
+        page_count >= 3 and counts[image.image_sha256] == page_count
+    )
+    if displayed_small or repeated:
+        return "header" if in_header else "footer"
+    return None
+
+
+def _is_full_page(image: RasterImage, page: PageContent) -> bool:
+    return image.box.area >= page.width * page.height * 0.80
+
+
+def _is_full_page_box(asset: ExtractedAsset, page: PageContent) -> bool:
+    box = asset.occurrences[0].box
+    width = box[2] - box[0]
+    height = box[3] - box[1]
+    return width * height >= page.width * page.height * 0.80
+
+
+def _page_counts(pages: list[PageContent]) -> dict[str, int]:
+    counts: dict[str, int] = defaultdict(int)
+    for page in pages:
+        for digest in {image.image_sha256 for image in page.images}:
+            counts[digest] += 1
+    return counts
+
+
+def _group_decorations(items: list[ExtractedAsset]) -> list[ExtractedAsset]:
+    groups: dict[tuple[str | None, str], ExtractedAsset] = {}
+    order: list[ExtractedAsset] = []
+    for asset in items:
+        key = (asset.decoration_kind, asset.image_sha256)
+        existing = groups.get(key)
+        if existing is None:
+            groups[key] = asset
+            order.append(asset)
+        else:
+            existing.occurrences.extend(asset.occurrences)
+    for asset in order:
+        asset.occurrences.sort(key=lambda item: (item.page_number, item.box[1], item.box[0]))
+    return order
+
+
+def _asset_sort(asset: ExtractedAsset) -> tuple:
+    box = asset.occurrences[0].box
+    return (asset.occurrences[0].page_number, box[1], box[0])
+
+
+def _gap_below(image: Box, text: Box) -> float | None:
+    if text.y0 >= image.y1 - 3:
+        return text.y0 - image.y1
+    return None
+
+
+def _gap_above(image: Box, text: Box) -> float | None:
+    if text.y1 <= image.y0 + 3:
+        return image.y0 - text.y1
+    return None
+
+
+def _overlap_x(left: Box, right: Box) -> float:
+    x0 = max(left.x0, right.x0)
+    x1 = min(left.x1, right.x1)
+    if x1 <= x0:
+        return 0.0
+    denom = min(left.width, right.width)
+    if denom <= 0:
+        return 0.0
+    return (x1 - x0) / denom
+
+
+def _intersection_area(left: Box, right: Box) -> float:
+    x0 = max(left.x0, right.x0)
+    y0 = max(left.y0, right.y0)
+    x1 = min(left.x1, right.x1)
+    y1 = min(left.y1, right.y1)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    return (x1 - x0) * (y1 - y0)
+
+
+def _iou(left: Box, right: Box) -> float:
+    shared = _intersection_area(left, right)
+    if shared <= 0:
+        return 0.0
+    union = left.area + right.area - shared
+    return shared / union if union else 0.0
+
+
+def _mostly_inside(image: Box, region: Box) -> bool:
+    if image.area <= 0:
+        return False
+    return _intersection_area(image, region) >= 0.5 * image.area
+
+
+def _coverage(image: Box, region: Box) -> float:
+    if region.area <= 0:
+        return 0.0
+    return _intersection_area(image, region) / region.area

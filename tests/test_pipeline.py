@@ -1,0 +1,230 @@
+import io
+import json
+from pathlib import Path
+
+import pymupdf as fitz
+import pytest
+from PIL import Image, ImageDraw
+
+from pdf_image_catalog.models import CatalogError
+from pdf_image_catalog.pipeline import catalog_pdf
+from pdf_image_catalog.sample import build_sample_pdf
+
+
+def _png(color, size=(80, 60)):
+    image = Image.new("RGB", size, color)
+    ImageDraw.Draw(image).rectangle((8, 8, size[0] - 8, size[1] - 8), outline=(0, 0, 0))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _figures(catalog):
+    return [image for chapter in catalog["chapters"] for image in chapter["images"]]
+
+
+def test_sample_textbook_is_split_by_chapter_with_captions_and_tags(tmp_path):
+    pdf = tmp_path / "sample.pdf"
+    build_sample_pdf(pdf)
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+
+    assert catalog["summary"]["chapters_from"] == "outline"
+    assert catalog["summary"]["figure_count"] == 5
+    assert catalog["summary"]["chapter_count"] == 2
+    assert catalog["summary"]["decoration_count"] == 1
+    assert "placement_hint" in catalog["usage"]
+
+    chapters = {chapter["title"]: chapter for chapter in catalog["chapters"]}
+    assert set(chapters) == {"Introduction to Cells", "Tissues"}
+    intro = chapters["Introduction to Cells"]
+    tissues = chapters["Tissues"]
+    assert intro["start_page"] == 1 and intro["end_page"] == 2
+    assert tissues["start_page"] == 3 and tissues["end_page"] == 5
+    assert [image["figure_label"] for image in intro["images"]] == ["Figure 1.1", "Figure 1.2"]
+    assert [image["caption"] for image in tissues["images"]] == [
+        "Figure 2.1: Epithelial tissue under a microscope.",
+        "Figure 2.2: Red blood cells.",
+        "Root hair cells.",
+    ]
+
+    cell = intro["images"][0]
+    assert cell["file"] == "01-introduction-to-cells/p001-figure-1-1-simple-animal-cell.png"
+    assert cell["width"] == 480 and cell["height"] == 340
+    assert cell["extraction"] == "raster"
+    assert "animal cell" in cell["tags"]
+    assert "figure 1.1" in cell["tags"]
+    assert "membrane" in cell["placement_hint"]
+    assert any("Figure 1.1" in sentence for sentence in cell["relevant_sentences"])
+
+    diagram = intro["images"][1]
+    assert diagram["extraction"] == "rendered-region"
+    assert diagram["width"] > 500
+    assert diagram["file"] == "01-introduction-to-cells/p002-figure-1-2-mitochondrion.png"
+    assert "diagram" in diagram["tags"]
+    assert "folds" in diagram["placement_hint"]
+    _assert_blue(tmp_path / "out" / diagram["file"])
+
+    tissue = tissues["images"][0]
+    assert "micrograph" in tissue["tags"]
+    assert "epithelial tissue" in tissue["tags"]
+
+    root = tissues["images"][2]
+    assert root["figure_label"] is None
+    assert root["file"].endswith("p005-root-hair-cells.png")
+    assert "absorb water" in root["context"]
+
+    decoration = catalog["decorations"][0]
+    assert decoration["role"] == "decoration"
+    assert decoration["tags"] == ["header", "decoration", "not-a-lesson-figure"]
+    assert decoration["file"] == "decorations/repeated-header.png"
+    assert [item["page"] for item in decoration["occurrences"]] == [1, 2, 3, 4, 5]
+    assert "not-a-lesson-figure" not in {tag for image in _figures(catalog) for tag in image["tags"]}
+
+    out = tmp_path / "out"
+    for image in _figures(catalog) + [decoration]:
+        image_path = out / image["file"]
+        tags_path = out / image["tags_file"]
+        assert image_path.is_file()
+        sidecar = json.loads(tags_path.read_text(encoding="utf-8"))
+        assert sidecar["caption"] == image["caption"]
+        assert sidecar["tags"] == image["tags"]
+        with Image.open(image_path) as saved:
+            assert saved.info.get("Title") == image["title"]
+            assert saved.info.get("Keywords")
+
+    with Image.open(out / cell["file"]) as saved:
+        assert "animal cell" in saved.info["Keywords"]
+
+    stored = json.loads((out / "catalog.json").read_text(encoding="utf-8"))
+    assert stored["summary"]["figure_count"] == 5
+
+
+def test_headings_create_chapter_folders_and_front_matter(tmp_path):
+    pdf = tmp_path / "notes.pdf"
+    _heading_pdf(pdf)
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    assert catalog["summary"]["chapters_from"] == "headings"
+    titled = [chapter["title"] for chapter in catalog["chapters"]]
+    assert titled == ["Front matter", "Water", "Air"]
+    front = catalog["chapters"][0]
+    assert front["folder"] is None
+    assert not (tmp_path / "out" / "00-front-matter").exists()
+    water = catalog["chapters"][1]
+    assert water["folder"] == "01-water"
+    assert water["images"][0]["file"].startswith("01-water/")
+    assert "water cycle" in water["images"][0]["tags"]
+
+
+def test_page_text_names_an_image_that_has_no_caption(tmp_path):
+    pdf = tmp_path / "bare.pdf"
+    _bare_pdf(pdf)
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    images = _figures(catalog)
+    assert len(images) == 1
+    assert images[0]["caption"] == ""
+    assert images[0]["title"] == "Root hair cells absorb water"
+    assert images[0]["chapter_title"] == "Document"
+    assert "root hair" in images[0]["tags"]
+
+
+def test_unicode_caption_stays_in_the_tags(tmp_path):
+    pdf = tmp_path / "hindi.pdf"
+    _unicode_pdf(pdf)
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    image = _figures(catalog)[0]
+    assert image["title"] == "भारत"
+    assert "भारत" in image["tags"]
+    assert image["file"].endswith("p001-figure-3-1.png")
+    sidecar = json.loads((tmp_path / "out" / image["tags_file"]).read_text(encoding="utf-8"))
+    assert sidecar["title"] == "भारत"
+
+
+def test_replace_refuses_a_full_folder_until_asked(tmp_path):
+    pdf = tmp_path / "sample.pdf"
+    build_sample_pdf(pdf)
+    output = tmp_path / "out"
+    catalog_pdf(pdf, output)
+    with pytest.raises(CatalogError):
+        catalog_pdf(pdf, output)
+    again = catalog_pdf(pdf, output, replace=True)
+    assert again["summary"]["figure_count"] == 5
+
+
+def test_rejects_a_file_that_is_not_a_pdf(tmp_path):
+    bad = tmp_path / "notes.pdf"
+    bad.write_text("not a pdf", encoding="utf-8")
+    with pytest.raises(CatalogError):
+        catalog_pdf(bad, tmp_path / "out")
+
+
+def _heading_pdf(path: Path) -> None:
+    photo = _png((180, 210, 230))
+    document = fitz.open()
+    try:
+        title = document.new_page(width=595, height=842)
+        title.insert_text((72, 90), "Biology Notes", fontsize=20, fontname="helv")
+        title.insert_textbox(
+            fitz.Rect(72, 120, 520, 180),
+            "A short set of notes.",
+            fontsize=12,
+            fontname="helv",
+        )
+        water = document.new_page(width=595, height=842)
+        water.insert_text((72, 90), "Chapter 1", fontsize=22, fontname="helv")
+        water.insert_text((72, 120), "Water", fontsize=16, fontname="helv")
+        water.insert_image(fitz.Rect(100, 220, 400, 420), stream=photo)
+        water.insert_text((100, 440), "Figure 1.1: The water cycle.", fontsize=12, fontname="helv")
+        air = document.new_page(width=595, height=842)
+        air.insert_text((72, 90), "Chapter 2", fontsize=22, fontname="helv")
+        air.insert_text((72, 120), "Air", fontsize=16, fontname="helv")
+        air.insert_image(fitz.Rect(100, 220, 400, 420), stream=photo)
+        air.insert_text((100, 440), "Figure 2.1: Wind patterns.", fontsize=12, fontname="helv")
+        document.save(path)
+    finally:
+        document.close()
+
+
+def _bare_pdf(path: Path) -> None:
+    photo = _png((210, 180, 140), (120, 90))
+    document = fitz.open()
+    try:
+        page = document.new_page(width=595, height=842)
+        page.insert_text((72, 160), "Root hair cells absorb water.", fontsize=12, fontname="helv")
+        page.insert_image(fitz.Rect(100, 220, 360, 420), stream=photo)
+        document.save(path)
+    finally:
+        document.close()
+
+
+def _unicode_pdf(path: Path) -> None:
+    font_dir = Path("/usr/share/fonts/truetype/noto")
+    if not (font_dir / "NotoSansDevanagari-Regular.ttf").is_file():
+        pytest.skip("Devanagari font is not installed")
+    photo = _png((140, 180, 210), (100, 80))
+    css = """
+    @font-face { font-family: deva; src: url(NotoSansDevanagari-Regular.ttf); }
+    body { font-family: deva; font-size: 14px; }
+    """
+    document = fitz.open()
+    try:
+        page = document.new_page(width=595, height=842)
+        page.insert_image(fitz.Rect(100, 180, 400, 400), stream=photo)
+        page.insert_htmlbox(
+            fitz.Rect(100, 410, 500, 460),
+            "<p>Figure 3.1: भारत.</p>",
+            css=css,
+            archive=fitz.Archive(str(font_dir)),
+        )
+        document.save(path)
+    finally:
+        document.close()
+
+
+def _assert_blue(path: Path) -> None:
+    image = Image.open(path).convert("RGB")
+    pixels = image.tobytes()
+    for offset in range(0, len(pixels), 3):
+        red, green, blue = pixels[offset : offset + 3]
+        if blue > 80 and blue > red + 30 and blue > green + 30:
+            return
+    raise AssertionError(f"{path.name} does not contain the vector diagram")

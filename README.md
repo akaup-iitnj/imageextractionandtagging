@@ -1,1 +1,129 @@
-# imageextractionandtagging
+# Textbook figures
+
+This is step 1 of a video-course pipeline. It reads one textbook PDF and writes the figures the later steps are allowed to use.
+
+A later model should not invent or attach pictures. It should choose from this catalog: match the lesson sentence to `placement_hint`, `tags`, and `caption`, then use that file. Margin art is stored separately and marked `not-a-lesson-figure`.
+
+The extraction logic is a Python library. The small web page only calls that library, so it can be copied into another stack or run as a command.
+
+## Run it
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+pytest
+python -m pdf_image_catalog sample -o examples/sample-textbook.pdf
+python -m pdf_image_catalog extract examples/sample-textbook.pdf -o output --replace
+python -m pdf_image_catalog serve
+```
+
+Open http://127.0.0.1:8000 and drop in a textbook PDF. `serve` does not send the PDF anywhere. Tags come from the caption and the page text.
+
+From Python:
+
+```python
+from pdf_image_catalog import catalog_pdf
+
+catalog = catalog_pdf("textbook.pdf", "output", replace=True)
+```
+
+The same dictionary is written to `output/catalog.json`.
+
+## What you get
+
+```text
+output/
+  catalog.json
+  01-introduction-to-cells/
+    manifest.json
+    p001-figure-1-1-simple-animal-cell.png
+    p001-figure-1-1-simple-animal-cell.tags.json
+    p002-figure-1-2-mitochondrion.png
+    p002-figure-1-2-mitochondrion.tags.json
+  02-tissues/
+    manifest.json
+    ...
+  decorations/
+    repeated-header.png
+    repeated-header.tags.json
+```
+
+Chapters come from the PDF outline when the file has one. Otherwise a line such as `Chapter 1` near the top of a page starts a chapter, and the next short line (`Water`, `Tissues`) becomes the folder name. Pages before the first chapter are front matter and do not get a folder unless they contain a figure.
+
+Each lesson figure is one PNG plus a sidecar `.tags.json` with the same base name. The PNG also stores the title, the placement hint, and the tags in its text metadata. File names are ASCII so the folders copy onto Windows. Captions and tags keep the original script, including Hindi.
+
+`catalog.json` is the handoff to the next step. `contract_version` is `"1"`. A figure record looks like this:
+
+```json
+{
+  "id": "ch01-p001-figure-1-1",
+  "file": "01-introduction-to-cells/p001-figure-1-1-simple-animal-cell.png",
+  "tags_file": "01-introduction-to-cells/p001-figure-1-1-simple-animal-cell.tags.json",
+  "page": 1,
+  "figure_label": "Figure 1.1",
+  "title": "A simple animal cell",
+  "caption": "Figure 1.1: A simple animal cell.",
+  "tags": ["simple animal cell", "animal cell", "introduction to cells", "figure 1.1"],
+  "placement_hint": "Use this figure when the lesson is about A simple animal cell in Introduction to Cells (Figure 1.1). The textbook says: As shown in Figure 1.1, the membrane encloses the cytoplasm.",
+  "relevant_sentences": ["As shown in Figure 1.1, the membrane encloses the cytoplasm."],
+  "context": "The text of the page, in reading order.",
+  "extraction": "raster"
+}
+```
+
+`extraction` is `raster` for a photo stored in the PDF, `rendered-region` for a diagram that was drawn on the page rather than embedded as an image, and `full-page-scan` when one image covers the page.
+
+## How the logic is split
+
+Copy these modules, in this order:
+
+| Module | What it does |
+| --- | --- |
+| `extract.py` | Walks each page. Reads text and images with their positions. Pairs a caption with the image above or below it. Renders the page region when the caption has no embedded image. |
+| `chapters.py` | Turns the outline, or `Chapter` / `Unit` headings, into page ranges. |
+| `textutil.py` | Caption parsing, ASCII file names, and the sentences that cite `Figure 1.1`. |
+| `tagging.py` | Builds the title, tags, and placement hint from the caption and those sentences. |
+| `export.py` | Writes the chapter folders, sidecars, and `catalog.json`. |
+| `pipeline.py` | Runs the stages. `catalog_pdf` is the function to call. |
+
+A caption is a line such as `Figure 1.1: A simple animal cell.` A sentence that only mentions the figure (`As shown in Figure 1.1, ...`) stays in `relevant_sentences` and is not treated as the caption. A short label under an image, such as `Root hair cells.`, is kept when it has no figure number.
+
+The same small image in the top or bottom margin of many pages is written once under `decorations/` and tagged `not-a-lesson-figure`.
+
+## Swap in your own tagger
+
+The default tagger does not call a model. To name figures with your own model, pass any object with `tag(figure) -> TagResult`. `figure` is a `TagInput`: caption, chapter, page text, citing sentences, and the PNG bytes.
+
+```python
+from pdf_image_catalog import TagResult, catalog_pdf
+
+class GatewayTagger:
+    def tag(self, figure):
+        return TagResult(
+            title="Animal cell",
+            tags=["animal cell", "nucleus"],
+            description="A labeled animal cell.",
+            placement_hint="Use when the lesson explains the animal cell.",
+        )
+
+catalog_pdf("textbook.pdf", "output", tagger=GatewayTagger(), replace=True)
+```
+
+`pdf_image_catalog.llm_tagger.OpenAICompatibleTagger` is one implementation. It posts to an OpenAI-compatible chat endpoint and sends the figure image. On a failure it keeps the caption-based tags and sets `warning` on that figure.
+
+```bash
+export PDF_CATALOG_LLM_API_KEY=...
+export PDF_CATALOG_LLM_BASE_URL=https://api.openai.com/v1   # optional
+export PDF_CATALOG_LLM_MODEL=gpt-4o-mini                     # optional
+python -m pdf_image_catalog extract textbook.pdf -o output --replace --tagger llm
+```
+
+File names stay on the caption either way, so a model rename does not move the files.
+
+## Limits
+
+- A scanned textbook whose pages are each one image is kept as `full-page-scan`. This step does not cut figures out of a scan.
+- A diagram without a `Figure` / `Fig.` / `Plate` caption is saved with the nearest paragraph as its name.
+- Two chapters that start on the same PDF page share that page; the later chapter receives its figures.
+- Password-protected PDFs are refused.
