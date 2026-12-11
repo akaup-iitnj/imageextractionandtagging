@@ -189,14 +189,19 @@ def _decoration_tag(asset: ExtractedAsset) -> TagResult:
         "header": "Repeated header" if repeated else "Header mark",
         "footer": "Repeated footer" if repeated else "Footer mark",
         "ornament": "Page ornament",
+        "icon": "Callout icon",
     }
+    if kind == "icon":
+        description = "A small callout mark, such as a tip or warning icon, separate from the lesson figures."
+        hint = "Do not use this as a lesson figure. It marks a tip, warning, or sidebar in the textbook."
+    else:
+        description = "Artwork that sits in the page margin, separate from the lesson figures."
+        hint = "Do not use this as a lesson figure. It is page furniture from the textbook margin."
     return TagResult(
         title=titles.get(kind, "Page ornament"),
         tags=[kind, "decoration", "not-a-lesson-figure"],
-        description="Artwork that sits in the page margin, separate from the lesson figures.",
-        placement_hint=(
-            "Do not use this as a lesson figure. It is page furniture from the textbook margin."
-        ),
+        description=description,
+        placement_hint=hint,
     )
 
 

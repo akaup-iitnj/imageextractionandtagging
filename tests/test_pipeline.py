@@ -115,6 +115,59 @@ def test_headings_create_chapter_folders_and_front_matter(tmp_path):
     assert "water cycle" in water["images"][0]["tags"]
 
 
+def test_smaller_type_under_a_photo_is_the_caption(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((72, 90), "Trucks need a permit before they park.", fontsize=15)
+    page.insert_image(fitz.Rect(72, 120, 420, 300), stream=_png((40, 90, 160), (480, 300)))
+    caption = (
+        "The Border Grill Truck serves up gourmet tacos, quesadillas, and other "
+        "Mexican favorites in and around the Los Angeles area."
+    )
+    page.insert_text((72, 322), caption, fontsize=10)
+    page.insert_text(
+        (72, 420),
+        "Gourmet food trucks cost more to stock than a hot-dog cart, and the menu changes with the season.",
+        fontsize=15,
+    )
+    page.insert_image(fitz.Rect(72, 480, 420, 640), stream=_png((180, 40, 40), (480, 300)))
+    page.insert_text(
+        (72, 680),
+        "Compared to a restaurant, a food truck has a much smaller kitchen and a shorter menu, which changes how the owner buys ingredients.",
+        fontsize=15,
+    )
+    pdf = tmp_path / "photos.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert len(figures) == 2
+    named = next(item for item in figures if "Border Grill" in item["caption"])
+    assert named["title"].startswith("The Border Grill Truck")
+    assert named["caption"].startswith("The Border Grill Truck")
+    bare = next(item for item in figures if item is not named)
+    assert bare["caption"] == ""
+
+
+def test_small_callout_icons_are_not_lesson_figures(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(72, 100, 106, 134), stream=_png((255, 200, 0), (45, 45)))
+    page.insert_text((120, 124), "tip Start with a short menu you can cook well.", fontsize=12)
+    page.insert_image(fitz.Rect(72, 180, 400, 340), stream=_png((20, 80, 140), (400, 260)))
+    page.insert_text((72, 362), "Figure 1.1: A taco truck at lunch.", fontsize=12)
+    pdf = tmp_path / "icons.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    assert catalog["summary"]["figure_count"] == 1
+    assert catalog["summary"]["decoration_count"] == 1
+    assert catalog["decorations"][0]["decoration_kind"] == "icon"
+    assert catalog["chapters"][0]["images"][0]["figure_label"] == "Figure 1.1"
+
+
 def test_page_text_names_an_image_that_has_no_caption(tmp_path):
     pdf = tmp_path / "bare.pdf"
     _bare_pdf(pdf)

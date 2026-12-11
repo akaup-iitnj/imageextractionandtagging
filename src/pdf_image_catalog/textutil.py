@@ -151,6 +151,22 @@ def looks_like_caption_start(text: str) -> bool:
     return _CAPTION_START.match(normalize_space(text)) is not None
 
 
+def is_small_type_caption(text: str, font_size: float, body_size: float) -> bool:
+    """A caption set in smaller type directly under a photo.
+
+    Many textbooks do this instead of writing "Figure 1". The line can start
+    with "The" and run longer than a label, as long as it is clearly smaller
+    than the body text.
+    """
+
+    clean = normalize_space(text)
+    if len(clean) < 8 or len(clean) > 240 or len(clean.split()) > 45:
+        return False
+    if body_size <= 0 or font_size <= 0:
+        return False
+    return font_size <= body_size - 1.5 and font_size <= body_size * 0.92
+
+
 def is_weak_caption(text: str) -> bool:
     """A short line sitting under a figure, with no "Figure" label."""
 

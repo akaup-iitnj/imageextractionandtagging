@@ -34,6 +34,7 @@ from pdf_image_catalog.models import (
     TextBlock,
 )
 from pdf_image_catalog.textutil import (
+    is_small_type_caption,
     is_weak_caption,
     looks_like_caption_start,
     normalize_space,
@@ -153,10 +154,11 @@ def _pair_images(
     texts: list[TextBlock],
     page: PageContent,
 ) -> tuple[dict[int, ExtractedAsset], set[int]]:
+    body_size = _body_font_size(texts)
     candidates: list[tuple[float, int, int, TextBlock]] = []
     for image_index, image in enumerate(images):
         for text_index, text in enumerate(texts):
-            score = _caption_score(image.box, text, page)
+            score = _caption_score(image.box, text, page, body_size)
             if score is not None:
                 candidates.append((score, image_index, text_index, text))
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -242,14 +244,15 @@ def _render_unpaired_captions(
 
 
 def _figure_from_raster(image: RasterImage, page: PageContent, caption_text: str) -> ExtractedAsset:
-    parsed = parse_strong_caption(caption_text) if caption_text else None
-    if parsed:
-        label, title = parsed
+    # The scorer already decided this block is the caption.
+    if caption_text:
+        parsed = parse_strong_caption(caption_text)
+        if parsed:
+            label, title = parsed
+        else:
+            label = None
+            title = normalize_space(caption_text).rstrip(".").strip()
         caption = normalize_space(caption_text)
-    elif caption_text and is_weak_caption(caption_text):
-        label = None
-        caption = normalize_space(caption_text)
-        title = caption.rstrip(".").strip()
     else:
         label = None
         caption = ""
@@ -525,7 +528,21 @@ def _combine_blocks(blocks: list[TextBlock]) -> TextBlock:
     return TextBlock(box, text, size)
 
 
-def _caption_score(image: Box, text: TextBlock, page: PageContent) -> float | None:
+def _body_font_size(texts: list[TextBlock]) -> float:
+    weights = [(block.font_size, max(len(block.text), 1)) for block in texts]
+    if not weights:
+        return 12.0
+    weights.sort(key=lambda item: item[0])
+    total = sum(weight for _, weight in weights)
+    running = 0
+    for size, weight in weights:
+        running += weight
+        if running >= total / 2:
+            return size
+    return weights[-1][0]
+
+
+def _caption_score(image: Box, text: TextBlock, page: PageContent, body_size: float) -> float | None:
     if looks_like_chapter_heading(text.text):
         return None
     below = _gap_below(image, text.box)
@@ -540,10 +557,20 @@ def _caption_score(image: Box, text: TextBlock, page: PageContent) -> float | No
     if _overlap_x(image, text.box) < 0.25 and _overlap_x(padded, text.box) < 0.25:
         return None
     strong = parse_strong_caption(text.text) is not None
+    small = (
+        below is not None
+        and below <= 18
+        and is_small_type_caption(text.text, text.font_size, body_size)
+    )
     weak = below is not None and below <= 22 and is_weak_caption(text.text)
-    if not strong and not weak:
+    if not strong and not small and not weak:
         return None
-    score = 10.0 if strong else 4.0
+    if strong:
+        score = 10.0
+    elif small:
+        score = 8.0
+    else:
+        score = 4.0
     if below is not None:
         score += 3
     score -= gap / 20
@@ -636,6 +663,15 @@ def _decoration_kind(
     in_header = image.box.y1 <= page.height * 0.12
     in_footer = image.box.y0 >= page.height * 0.88
     if not in_header and not in_footer:
+        # Tip, warning, and similar callout marks are small squares in the text.
+        # A lesson photo is much larger than this. Margin marks stay header/footer.
+        if (
+            image.width <= 128
+            and image.height <= 128
+            and image.box.width <= 48
+            and image.box.height <= 48
+        ):
+            return "icon"
         return None
     displayed_small = image.box.width <= 140 and image.box.height <= 80
     repeated = counts[image.image_sha256] >= 3 or (

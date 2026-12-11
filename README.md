@@ -87,7 +87,7 @@ Copy these modules, in this order:
 | `export.py` | Writes the chapter folders, sidecars, and `catalog.json`. |
 | `pipeline.py` | Runs the stages. `catalog_pdf` is the function to call. |
 
-A caption is a line such as `Figure 1.1: A simple animal cell.` A sentence that only mentions the figure (`As shown in Figure 1.1, ...`) stays in `relevant_sentences` and is not treated as the caption. A short label under an image, such as `Root hair cells.`, is kept when it has no figure number.
+A caption is a line such as `Figure 1.1: A simple animal cell.` A sentence that only mentions the figure (`As shown in Figure 1.1, ...`) stays in `relevant_sentences` and is not treated as the caption. A short label under an image, such as `Root hair cells.`, is kept when it has no figure number. A longer sentence set in smaller type directly under a photo, such as `The Border Grill Truck serves up gourmet tacos...`, is kept as that photo's caption. Body text at the normal size is not. A small square callout mark (a tip or warning icon) is stored with the page furniture, not as a lesson figure.
 
 The same small image in the top or bottom margin of many pages is written once under `decorations/` and tagged `not-a-lesson-figure`.
 
