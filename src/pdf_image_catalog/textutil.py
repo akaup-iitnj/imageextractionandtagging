@@ -25,6 +25,9 @@ _KIND = {
 # The separator after the figure number is a colon, dash, or a period that
 # ends the number. A dot inside "1.1" stays part of the number, so a sentence
 # such as "Figure 1.2 shows the cell" is not treated as a caption.
+# A number may carry a section letter, as in "Figure C-3." or "Figure I-1." (hyphen or en dash).
+_NUMBER = r"(?:[a-z]{1,2}\s?[\u2013\u2014\-]\s?\d+(?:\.\d+)*|\d+(?:[.\-]\d+)+|\d+)"
+
 _CAPTION_RE = re.compile(
     r"""
     ^\s*
@@ -32,7 +35,9 @@ _CAPTION_RE = re.compile(
     \.?
     \s*
     (?:
-        (?P<num>\d+(?:[.\-]\d+)+|\d+)
+        (?P<num>"""
+    + _NUMBER
+    + r""")
         \s*
     )?
     (?P<sep>[:\u2013\u2014]|\.(?:\s|$)|\-\s*)
@@ -44,7 +49,8 @@ _CAPTION_RE = re.compile(
 )
 
 _CAPTION_START = re.compile(
-    r"^\s*(fig(?:ure)?|plate|diagram|photo(?:graph)?|illustration|chart|graph|map|image)\.?\s*\d",
+    r"^\s*(fig(?:ure)?|plate|diagram|photo(?:graph)?|illustration|chart|graph|map|image)\.?\s*"
+    + _NUMBER,
     re.IGNORECASE,
 )
 
@@ -252,11 +258,18 @@ def relevant_sentences(page_text: str, caption: str, label: str | None) -> list[
             re.IGNORECASE,
         )
     found: list[str] = []
-    for sentence in split_sentences(page_text):
-        if same_caption(sentence, caption):
-            continue
-        if pattern.search(sentence):
-            found.append(sentence)
+    # Split each text block on its own, so one figure's caption is never glued
+    # onto the next figure's label ("Schematic of ... manifold Figure C-4.")
+    # and quoted as a sentence about the next figure.
+    for block in page_text.split("\n"):
+        for sentence in split_sentences(block):
+            if same_caption(sentence, caption):
+                continue
+            # "Figure C-3." alone is the label of a caption, not a sentence.
+            if not pattern.sub("", sentence).strip(" .:;,\u2013\u2014-"):
+                continue
+            if pattern.search(sentence):
+                found.append(sentence)
     return found
 
 

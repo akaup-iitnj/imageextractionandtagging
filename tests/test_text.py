@@ -19,6 +19,18 @@ def test_strong_captions_keep_dotted_numbers():
     assert parse_strong_caption("Figure 1.1.") == ("Figure 1.1", "Figure 1.1")
 
 
+def test_strong_captions_accept_a_section_letter():
+    assert parse_strong_caption("Figure C\u20133. Schematic of two-valve, three-hose manifold") == (
+        "Figure C\u20133",
+        "Schematic of two-valve, three-hose manifold",
+    )
+    assert parse_strong_caption("Figure I-1. Example of flammability limits") == (
+        "Figure I-1",
+        "Example of flammability limits",
+    )
+    assert parse_strong_caption("Figure C\u201314 shows a typical two-stage vacuum pump") is None
+
+
 def test_a_sentence_that_mentions_a_figure_is_not_a_caption():
     assert parse_strong_caption("Figure 1.2 shows the folds") is None
     assert parse_strong_caption("The inner folds in Figure 1.2 are where the cell makes energy.") is None

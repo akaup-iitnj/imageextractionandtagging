@@ -168,6 +168,50 @@ def test_small_callout_icons_are_not_lesson_figures(tmp_path):
     assert catalog["chapters"][0]["images"][0]["figure_label"] == "Figure 1.1"
 
 
+def test_repeated_callout_mascots_are_decorations(tmp_path):
+    # A callout picture about an inch across, used on several pages beside "Tip".
+    mascot = _png((255, 220, 0), (200, 150))
+    document = fitz.open()
+    for number in range(3):
+        page = document.new_page()
+        page.insert_image(fitz.Rect(90, 100, 190, 175), stream=mascot)
+        page.insert_text((200, 130), "Tip", fontsize=24)
+        page.insert_text((200, 160), f"Short hint number {number}.", fontsize=12)
+    page = document[0]
+    page.insert_image(fitz.Rect(150, 300, 450, 500), stream=_png((20, 80, 140), (600, 400)))
+    page.insert_text((200, 514), "Figure C-1. A recovery cylinder", fontsize=11)
+    page.insert_text((72, 540), "The cylinder holds the recovered refrigerant.", fontsize=12)
+    pdf = tmp_path / "mascots.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert len(figures) == 1
+    assert figures[0]["caption"] == "Figure C-1. A recovery cylinder"
+    assert catalog["decorations"][0]["decoration_kind"] == "icon"
+    assert len(catalog["decorations"][0]["occurrences"]) == 3
+
+
+def test_transparent_picture_is_put_on_white(tmp_path):
+    picture = Image.new("RGBA", (300, 200), (0, 0, 0, 0))
+    ImageDraw.Draw(picture).rectangle((100, 50, 200, 150), fill=(200, 0, 0, 255))
+    buffer = io.BytesIO()
+    picture.save(buffer, format="PNG")
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_image(fitz.Rect(150, 200, 450, 400), stream=buffer.getvalue())
+    page.insert_text((200, 414), "Figure 1: A red square", fontsize=11)
+    pdf = tmp_path / "alpha.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figure = _figures(catalog)[0]
+    image = Image.open(tmp_path / "out" / figure["file"]).convert("RGB")
+    assert image.getpixel((5, 5)) == (255, 255, 255)
+
+
 def test_page_text_names_an_image_that_has_no_caption(tmp_path):
     pdf = tmp_path / "bare.pdf"
     _bare_pdf(pdf)

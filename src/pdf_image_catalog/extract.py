@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
 from collections import defaultdict
 
 import pymupdf as fitz
@@ -228,7 +229,7 @@ def _render_unpaired_captions(
             figure_label=label,
             title=title,
             context=context,
-            nearby=_nearby(page.texts, region, text.text),
+            nearby=_nearby(_body_texts(page), region, text.text),
             relevant=relevant_sentences(context, text.text, label),
             png=png,
             width=width,
@@ -266,7 +267,7 @@ def _figure_from_raster(image: RasterImage, page: PageContent, caption_text: str
         figure_label=label,
         title=title,
         context=context,
-        nearby=_nearby(page.texts, image.box, caption),
+        nearby=_nearby(_body_texts(page), image.box, caption),
         relevant=relevant_sentences(context, caption, label),
         png=image.png,
         width=image.width,
@@ -340,16 +341,28 @@ def _text_blocks(page: fitz.Page) -> list[TextBlock]:
         if block.get("type") != 0:
             continue
         lines: list[str] = []
+        boxes: list[tuple[float, float, float, float]] = []
         max_size = 0.0
         for line in block.get("lines", []):
             spans = line.get("spans", [])
-            lines.append("".join(span.get("text", "") for span in spans))
+            line_text = "".join(span.get("text", "") for span in spans)
+            # A blank line (a lone space left by the layout program) must not
+            # stretch the block's box or set its type size. Otherwise a caption
+            # set just under a photo looks like it overlaps the photo.
+            if not line_text.strip():
+                continue
+            lines.append(line_text)
+            boxes.append(tuple(line["bbox"]))
             for span in spans:
-                max_size = max(max_size, float(span.get("size", 0)))
+                if span.get("text", "").strip():
+                    max_size = max(max_size, float(span.get("size", 0)))
         text = normalize_space(" ".join(lines))
         if not text:
             continue
-        x0, y0, x1, y1 = block["bbox"]
+        x0 = min(box[0] for box in boxes)
+        y0 = min(box[1] for box in boxes)
+        x1 = max(box[2] for box in boxes)
+        y1 = max(box[3] for box in boxes)
         blocks.append(TextBlock(Box(x0, y0, x1, y1), text, max_size or 11.0))
     return blocks
 
@@ -361,6 +374,7 @@ def _raster_images(
 ) -> tuple[list[RasterImage], list[str]]:
     warnings: list[str] = []
     masks = _soft_masks(page)
+    mask_of = _mask_by_image(page)
     found: list[RasterImage] = []
     try:
         info_list = page.get_image_info(xrefs=True)
@@ -382,7 +396,7 @@ def _raster_images(
         if xref <= 0:
             continue
         try:
-            image = _load_xref_image(document, xref)
+            image = _load_xref_image(document, xref, mask_of.get(xref, 0))
         except Exception as exc:
             warnings.append(
                 f"Page {page_number}: skipped an embedded image ({exc.__class__.__name__})."
@@ -433,7 +447,23 @@ def _soft_masks(page: fitz.Page) -> set[int]:
     return masks
 
 
-def _load_xref_image(document: fitz.Document, xref: int) -> Image.Image:
+def _mask_by_image(page: fitz.Page) -> dict[int, int]:
+    try:
+        items = page.get_images(full=True)
+    except Exception:
+        return {}
+    return {int(item[0]): int(item[1]) for item in items if len(item) > 1 and item[1]}
+
+
+def _load_xref_image(document: fitz.Document, xref: int, smask: int = 0) -> Image.Image:
+    if smask:
+        # The page shows this picture through a soft mask (transparency).
+        # Without the mask the clear parts come out black and can hide the
+        # labels, so put the picture on white as the page shows it.
+        try:
+            return _masked_on_white(document, xref, smask)
+        except Exception:
+            pass
     info = document.extract_image(xref)
     try:
         return Image.open(io.BytesIO(info["image"])).convert("RGB")
@@ -442,6 +472,21 @@ def _load_xref_image(document: fitz.Document, xref: int) -> Image.Image:
         if pixmap.colorspace and pixmap.colorspace.n not in (1, 3):
             pixmap = fitz.Pixmap(fitz.csRGB, pixmap)
         return Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
+
+
+def _masked_on_white(document: fitz.Document, xref: int, smask: int) -> Image.Image:
+    base = fitz.Pixmap(document, xref)
+    if base.alpha:
+        base = fitz.Pixmap(base, 0)
+    if not base.colorspace or base.colorspace.n != 3:
+        base = fitz.Pixmap(fitz.csRGB, base)
+    mask = fitz.Pixmap(document, smask)
+    picture = Image.frombytes("RGB", (base.width, base.height), base.samples)
+    alpha = Image.frombytes("L", (mask.width, mask.height), mask.samples[:: mask.n])
+    if alpha.size != picture.size:
+        alpha = alpha.resize(picture.size)
+    white = Image.new("RGB", picture.size, (255, 255, 255))
+    return Image.composite(picture, white, alpha)
 
 
 def _encode(image: Image.Image) -> tuple[bytes, str, int, int]:
@@ -505,7 +550,13 @@ def _merge_caption_blocks(blocks: list[TextBlock]) -> list[TextBlock]:
 
 def _caption_continues(left: TextBlock, right: TextBlock) -> bool:
     gap = right.box.y0 - left.box.y1
-    if gap < -2 or gap > 12:
+    # Tight leading can make a caption's second line start a little above the
+    # bottom of the first line's box.
+    if gap < -4 or gap > 12:
+        return False
+    # Body text set in a different size after the caption is a new paragraph,
+    # not the rest of the caption.
+    if abs(left.font_size - right.font_size) > 0.5:
         return False
     if _overlap_x(left.box, right.box) < 0.4:
         return False
@@ -614,6 +665,24 @@ def _column_bounds(caption: TextBlock, texts: list[TextBlock]) -> tuple[float, f
     return min(box.x0 for box in peers) - 6, max(box.x1 for box in peers) + 6
 
 
+def _body_texts(page: PageContent) -> list[TextBlock]:
+    """Text outside the running header and footer bands.
+
+    A running footer such as "88 Core Section" is the nearest text under a
+    figure that runs to the bottom margin, but it says nothing about the figure.
+    The caption of a neighboring figure is skipped for the same reason.
+    """
+
+    top = page.height * 0.06
+    bottom = page.height * 0.94
+    # Another figure's caption is not text about this figure either.
+    return [
+        block
+        for block in page.texts
+        if block.box.y1 > top and block.box.y0 < bottom and not parse_strong_caption(block.text)
+    ]
+
+
 def _nearby(texts: list[TextBlock], box: Box, caption: str) -> str:
     above = [
         block
@@ -634,7 +703,7 @@ def _nearby(texts: list[TextBlock], box: Box, caption: str) -> str:
 
 
 def _title_from_nearby(page: PageContent, box: Box) -> str:
-    nearby = _nearby(page.texts, box, "")
+    nearby = _nearby(_body_texts(page), box, "")
     text = normalize_space(nearby)
     if not text:
         return f"Image on page {page.page_number}"
@@ -672,6 +741,12 @@ def _decoration_kind(
             and image.box.height <= 48
         ):
             return "icon"
+        # Larger callout mascots (about 1 to 1.5 inches) are still marks, not
+        # lesson figures: the same picture repeats through the book, or a
+        # callout word such as "Tip" or "Caution" sits right beside it.
+        if image.box.width <= 120 and image.box.height <= 100:
+            if counts[image.image_sha256] >= 3 or _beside_callout_word(image.box, page):
+                return "icon"
         return None
     displayed_small = image.box.width <= 140 and image.box.height <= 80
     repeated = counts[image.image_sha256] >= 3 or (
@@ -680,6 +755,23 @@ def _decoration_kind(
     if displayed_small or repeated:
         return "header" if in_header else "footer"
     return None
+
+
+_CALLOUT_WORDS = re.compile(
+    r"^(tips?|notes?|cautions?|warnings?|examples?|important|remember|danger)\b",
+    re.IGNORECASE,
+)
+
+
+def _beside_callout_word(box: Box, page: PageContent) -> bool:
+    for block in page.texts:
+        if block.box.x0 < box.x1 - 4 or block.box.x0 - box.x1 > 24:
+            continue
+        if block.box.y1 < box.y0 or block.box.y0 > box.y1:
+            continue
+        if _CALLOUT_WORDS.match(block.text):
+            return True
+    return False
 
 
 def _is_full_page(image: RasterImage, page: PageContent) -> bool:
