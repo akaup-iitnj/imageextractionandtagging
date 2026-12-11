@@ -88,7 +88,8 @@ def _tags(figure: TagInput, title: str) -> list[str]:
         tags.append("full-page-scan")
     chapter = figure.chapter_title.strip()
     if chapter and chapter not in {"Document", "Front matter"}:
-        tags.append(chapter.lower())
+        # The chapter title already lives on chapter_title. Repeating it on
+        # every figure does not help a later step choose among them.
         if figure.figure_label:
             tags.append(figure.figure_label.lower())
         for word in content_words(stripped):

@@ -31,6 +31,29 @@ def test_strong_captions_accept_a_section_letter():
     assert parse_strong_caption("Figure C\u201314 shows a typical two-stage vacuum pump") is None
 
 
+def test_table_captions_keep_the_number_and_ignore_a_mention():
+    assert parse_strong_caption("Table C\u20136. Refrigerant Tank Color Coding") == (
+        "Table C\u20136",
+        "Refrigerant Tank Color Coding",
+    )
+    assert parse_strong_caption("Table C\u20131 provides a list of refrigerant classes.") is None
+
+
+def test_relevant_sentences_drop_a_sentence_about_another_figure():
+    page = (
+        "Figure C\u201318. Photo of DOT classification tag\n"
+        "As shown in Figure C\u201318, the tag lists the hazard class.\n"
+        "You must also properly complete the shipping paperwork as shown in Figure C\u201319.\n"
+        "Figure C\u201318 and Figure C\u201319 are both required."
+    )
+    found = relevant_sentences(
+        page,
+        "Figure C\u201318. Photo of DOT classification tag",
+        "Figure C\u201318",
+    )
+    assert found == ["As shown in Figure C\u201318, the tag lists the hazard class."]
+
+
 def test_a_sentence_that_mentions_a_figure_is_not_a_caption():
     assert parse_strong_caption("Figure 1.2 shows the folds") is None
     assert parse_strong_caption("The inner folds in Figure 1.2 are where the cell makes energy.") is None

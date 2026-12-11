@@ -42,6 +42,7 @@ from pdf_image_catalog.textutil import (
     parse_strong_caption,
     relevant_sentences,
     same_caption,
+    text_about_this_figure,
 )
 
 def open_pdf(path: str) -> fitz.Document:
@@ -175,7 +176,13 @@ def _pair_images(
     for image_index, image in enumerate(images):
         caption_block = assigned.get(image_index)
         text = caption_block[1] if caption_block else None
-        stubs[image_index] = _figure_from_raster(image, page, text.text if text else "")
+        others = [other.box for index, other in enumerate(images) if index != image_index]
+        stubs[image_index] = _figure_from_raster(
+            image,
+            page,
+            text.text if text else "",
+            others,
+        )
     return stubs, used_text
 
 
@@ -208,7 +215,8 @@ def _render_unpaired_captions(
             and _mostly_inside(image.box, region)
         ]
         if len(inside) == 1 and _coverage(content[inside[0]].box, region) >= 0.55:
-            stubs[inside[0]] = _figure_from_raster(content[inside[0]], page, text.text)
+            others = [item.box for index, item in enumerate(content) if index != inside[0]]
+            stubs[inside[0]] = _figure_from_raster(content[inside[0]], page, text.text, others)
             used_text.add(text_index)
             continue
         try:
@@ -229,7 +237,13 @@ def _render_unpaired_captions(
             figure_label=label,
             title=title,
             context=context,
-            nearby=_nearby(_body_texts(page), region, text.text),
+            nearby=_nearby(
+                _body_texts(page),
+                region,
+                text.text,
+                [image.box for image in content],
+                label,
+            ),
             relevant=relevant_sentences(context, text.text, label),
             png=png,
             width=width,
@@ -244,7 +258,12 @@ def _render_unpaired_captions(
     return renders
 
 
-def _figure_from_raster(image: RasterImage, page: PageContent, caption_text: str) -> ExtractedAsset:
+def _figure_from_raster(
+    image: RasterImage,
+    page: PageContent,
+    caption_text: str,
+    obstacles: list[Box],
+) -> ExtractedAsset:
     # The scorer already decided this block is the caption.
     if caption_text:
         parsed = parse_strong_caption(caption_text)
@@ -257,7 +276,7 @@ def _figure_from_raster(image: RasterImage, page: PageContent, caption_text: str
     else:
         label = None
         caption = ""
-        title = _title_from_nearby(page, image.box)
+        title = _title_from_nearby(page, image.box, obstacles)
     context = _page_text(page.texts)
     return _make_asset(
         role="figure",
@@ -267,7 +286,7 @@ def _figure_from_raster(image: RasterImage, page: PageContent, caption_text: str
         figure_label=label,
         title=title,
         context=context,
-        nearby=_nearby(_body_texts(page), image.box, caption),
+        nearby=_nearby(_body_texts(page), image.box, caption, obstacles, label),
         relevant=relevant_sentences(context, caption, label),
         png=image.png,
         width=image.width,
@@ -683,27 +702,62 @@ def _body_texts(page: PageContent) -> list[TextBlock]:
     ]
 
 
-def _nearby(texts: list[TextBlock], box: Box, caption: str) -> str:
-    above = [
-        block
-        for block in texts
-        if block.box.y1 <= box.y0 + 4 and not same_caption(block.text, caption)
-    ]
-    below = [
-        block
-        for block in texts
-        if block.box.y0 >= box.y1 - 4 and not same_caption(block.text, caption)
-    ]
+def _nearby(
+    texts: list[TextBlock],
+    box: Box,
+    caption: str,
+    obstacles: list[Box] | None = None,
+    own_label: str | None = None,
+) -> str:
+    """The nearest text above and below this figure.
+
+    Text on the far side of another lesson image is about that other image.
+    A sentence that names a different figure, such as "as shown in Figure C-19"
+    under Figure C-18, is left out as well.
+    """
+
+    obstacles = obstacles or []
+
+    def usable(block: TextBlock) -> str:
+        if same_caption(block.text, caption):
+            return ""
+        if any(_image_between(box, block.box, other) for other in obstacles):
+            return ""
+        return text_about_this_figure(block.text, own_label)
+
     parts: list[str] = []
-    if above:
-        parts.append(max(above, key=lambda block: block.box.y1).text)
-    if below:
-        parts.append(min(below, key=lambda block: block.box.y0).text)
+    above = [block for block in texts if block.box.y1 <= box.y0 + 4]
+    below = [block for block in texts if block.box.y0 >= box.y1 - 4]
+    for group, newest_first in ((above, True), (below, False)):
+        ordered = sorted(
+            group,
+            key=lambda block: block.box.y1 if newest_first else block.box.y0,
+            reverse=newest_first,
+        )
+        for block in ordered:
+            cleaned = usable(block)
+            if cleaned:
+                parts.append(cleaned)
+                break
     return "\n".join(parts)
 
 
-def _title_from_nearby(page: PageContent, box: Box) -> str:
-    nearby = _nearby(_body_texts(page), box, "")
+def _image_between(figure: Box, text: Box, other: Box) -> bool:
+    """True when `other` sits in the gap between the figure and the text."""
+
+    if other.height < 8 or other.width < 8:
+        return False
+    if _overlap_x(other, figure) < 0.15 and _overlap_x(other, text) < 0.15:
+        return False
+    if text.y0 >= figure.y1 - 4:
+        return other.y0 >= figure.y1 - 2 and other.y1 <= text.y0 + 2
+    if text.y1 <= figure.y0 + 4:
+        return other.y1 <= figure.y0 + 2 and other.y0 >= text.y1 - 2
+    return False
+
+
+def _title_from_nearby(page: PageContent, box: Box, obstacles: list[Box]) -> str:
+    nearby = _nearby(_body_texts(page), box, "", obstacles)
     text = normalize_space(nearby)
     if not text:
         return f"Image on page {page.page_number}"

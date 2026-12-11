@@ -212,6 +212,94 @@ def test_transparent_picture_is_put_on_white(tmp_path):
     assert image.getpixel((5, 5)) == (255, 255, 255)
 
 
+def test_stacked_figures_do_not_borrow_a_neighbor(tmp_path):
+    top = _png((30, 80, 140), (400, 220))
+    bottom = _png((140, 80, 30), (400, 220))
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((72, 64), "The tag is attached to the cylinder.", fontsize=12)
+    page.insert_image(fitz.Rect(72, 80, 480, 220), stream=top)
+    page.insert_text(
+        (72, 240),
+        "Figure C-18. Photo of DOT classification tag",
+        fontsize=11,
+    )
+    page.insert_text(
+        (72, 280),
+        "You must also properly complete the shipping paperwork as shown in Figure C-19.",
+        fontsize=12,
+    )
+    page.insert_image(fitz.Rect(72, 310, 480, 470), stream=bottom)
+    page.insert_text(
+        (72, 490),
+        "Figure C-19. Typical shipping paperwork",
+        fontsize=11,
+    )
+    page.insert_text(
+        (72, 540),
+        "The compressor sits on the left of the cabinet.",
+        fontsize=12,
+    )
+    page.insert_text(
+        (72, 580),
+        "Figure I-9 shows a small appliance with two service stubs.",
+        fontsize=12,
+    )
+    pdf = tmp_path / "stacked.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figures = _figures(catalog)
+    assert [item["figure_label"] for item in figures] == ["Figure C-18", "Figure C-19"]
+    upper, lower = figures
+    assert upper["caption"] == "Figure C-18. Photo of DOT classification tag"
+    assert lower["caption"] == "Figure C-19. Typical shipping paperwork"
+    for item in figures:
+        blob = " ".join(
+            [
+                item["nearby_text"],
+                item["placement_hint"],
+                " ".join(item["relevant_sentences"]),
+            ]
+        )
+        assert "Figure C-19" not in blob or item is lower
+        assert "Figure I-9" not in blob
+        assert "shipping paperwork" not in blob or item is lower
+        assert "compressor sits" not in upper["nearby_text"]
+    assert "attached to the cylinder" in upper["nearby_text"]
+    assert "compressor sits" not in upper["placement_hint"]
+    assert "Figure I-9" not in lower["nearby_text"]
+    assert "Figure I-9" not in lower["placement_hint"]
+
+
+def test_table_caption_above_an_image_is_kept(tmp_path):
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text(
+        (72, 80),
+        "Table C-1 provides a list of refrigerant classes.",
+        fontsize=12,
+    )
+    page.insert_text((72, 140), "Table C-6. Refrigerant Tank Color Coding", fontsize=11)
+    page.insert_image(fitz.Rect(72, 160, 480, 400), stream=_png((200, 200, 210), (480, 300)))
+    document.set_toc([[1, "Core Section", 1]])
+    pdf = tmp_path / "table.pdf"
+    pdf.write_bytes(document.tobytes())
+    document.close()
+
+    catalog = catalog_pdf(pdf, tmp_path / "out")
+    figure = _figures(catalog)[0]
+    assert figure["figure_label"] == "Table C-6"
+    assert figure["caption"] == "Table C-6. Refrigerant Tank Color Coding"
+    assert figure["title"] == "Refrigerant Tank Color Coding"
+    assert "provides a list" not in figure["caption"]
+    assert "provides a list" not in figure["nearby_text"]
+    assert "provides a list" not in figure["placement_hint"]
+    assert "core section" not in figure["tags"]
+    assert figure["chapter_title"] == "Core Section"
+
+
 def test_page_text_names_an_image_that_has_no_caption(tmp_path):
     pdf = tmp_path / "bare.pdf"
     _bare_pdf(pdf)

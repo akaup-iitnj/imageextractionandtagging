@@ -87,7 +87,7 @@ Copy these modules, in this order:
 | `export.py` | Writes the chapter folders, sidecars, and `catalog.json`. |
 | `pipeline.py` | Runs the stages. `catalog_pdf` is the function to call. |
 
-A caption is a line such as `Figure 1.1: A simple animal cell.` A sentence that only mentions the figure (`As shown in Figure 1.1, ...`) stays in `relevant_sentences` and is not treated as the caption. A short label under an image, such as `Root hair cells.`, is kept when it has no figure number. A longer sentence set in smaller type directly under a photo, such as `The Border Grill Truck serves up gourmet tacos...`, is kept as that photo's caption. Body text at the normal size is not. A small square callout mark (a tip or warning icon) is stored with the page furniture, not as a lesson figure.
+A caption is a line such as `Figure 1.1: A simple animal cell.` or `Table C–6. Refrigerant Tank Color Coding`. A sentence that only mentions the figure (`As shown in Figure 1.1, ...` or `Table C–1 provides a list...`) stays out of the caption. Text on the far side of another figure, and a sentence that names a different figure, are not stored as this figure's nearby text. The chapter title is kept on `chapter_title` and is not repeated in `tags`. A sentence that cites this figure (`As shown in Figure 1.1, ...`) stays in `relevant_sentences`. A short label under an image, such as `Root hair cells.`, is kept when it has no figure number. A longer sentence set in smaller type directly under a photo, such as `The Border Grill Truck serves up gourmet tacos...`, is kept as that photo's caption. Body text at the normal size is not. A small square callout mark (a tip or warning icon) is stored with the page furniture, not as a lesson figure.
 
 The same small image in the top or bottom margin of many pages is written once under `decorations/` and tagged `not-a-lesson-figure`.
 
@@ -124,6 +124,6 @@ File names stay on the caption either way, so a model rename does not move the f
 ## Limits
 
 - A scanned textbook whose pages are each one image is kept as `full-page-scan`. This step does not cut figures out of a scan.
-- A diagram without a `Figure` / `Fig.` / `Plate` caption is saved with the nearest paragraph as its name.
+- A diagram without a `Figure` / `Fig.` / `Plate` / `Table` caption is saved with the nearest paragraph as its name.
 - Two chapters that start on the same PDF page share that page; the later chapter receives its figures.
 - Password-protected PDFs are refused.

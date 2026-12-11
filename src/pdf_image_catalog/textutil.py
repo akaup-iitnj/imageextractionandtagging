@@ -20,6 +20,7 @@ _KIND = {
     "graph": "Graph",
     "map": "Map",
     "image": "Image",
+    "table": "Table",
 }
 
 # The separator after the figure number is a colon, dash, or a period that
@@ -31,7 +32,7 @@ _NUMBER = r"(?:[a-z]{1,2}\s?[\u2013\u2014\-]\s?\d+(?:\.\d+)*|\d+(?:[.\-]\d+)+|\d
 _CAPTION_RE = re.compile(
     r"""
     ^\s*
-    (?P<kind>fig(?:ure)?|plate|diagram|photo(?:graph)?|illustration|chart|graph|map|image)
+    (?P<kind>fig(?:ure)?|plate|diagram|photo(?:graph)?|illustration|chart|graph|map|image|table)
     \.?
     \s*
     (?:
@@ -49,7 +50,7 @@ _CAPTION_RE = re.compile(
 )
 
 _CAPTION_START = re.compile(
-    r"^\s*(fig(?:ure)?|plate|diagram|photo(?:graph)?|illustration|chart|graph|map|image)\.?\s*"
+    r"^\s*(fig(?:ure)?|plate|diagram|photo(?:graph)?|illustration|chart|graph|map|image|table)\.?\s*"
     + _NUMBER,
     re.IGNORECASE,
 )
@@ -241,6 +242,56 @@ def same_caption(text: str, caption: str) -> bool:
     return False
 
 
+def _label_number(label: str) -> str:
+    parts = normalize_space(label).split()
+    if len(parts) < 2:
+        return ""
+    return _norm_number(parts[-1])
+
+
+def _norm_number(number: str) -> str:
+    return (
+        number.replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .replace(" ", "")
+        .casefold()
+    )
+
+
+def mentions_other_figure(text: str, own_label: str | None) -> bool:
+    """True when a sentence cites a figure or table other than this one.
+
+    "As shown in Figure C-19" is about C-19. It must not be stored as nearby
+    text or a citing sentence for Figure C-18.
+    """
+
+    own = _label_number(own_label or "")
+    if not own:
+        return False
+    for match in _CITE_RE.finditer(text):
+        if _norm_number(match.group("num")) != own:
+            return True
+    return False
+
+
+def text_about_this_figure(text: str, own_label: str | None) -> str:
+    """Drop sentences that cite a different figure or table."""
+
+    kept = [
+        sentence
+        for sentence in split_sentences(text)
+        if not mentions_other_figure(sentence, own_label)
+    ]
+    return " ".join(kept)
+
+
+_CITE_RE = re.compile(
+    r"\b(?:fig(?:ure)?|table|plate|diagram|photo(?:graph)?|illustration|chart|graph|map)\.?\s*"
+    r"(?P<num>" + _NUMBER + r")(?!\d)",
+    re.IGNORECASE,
+)
+
+
 def relevant_sentences(page_text: str, caption: str, label: str | None) -> list[str]:
     """Sentences on the page that cite this figure, excluding the caption itself."""
 
@@ -264,6 +315,8 @@ def relevant_sentences(page_text: str, caption: str, label: str | None) -> list[
     for block in page_text.split("\n"):
         for sentence in split_sentences(block):
             if same_caption(sentence, caption):
+                continue
+            if mentions_other_figure(sentence, label):
                 continue
             # "Figure C-3." alone is the label of a caption, not a sentence.
             if not pattern.sub("", sentence).strip(" .:;,\u2013\u2014-"):
